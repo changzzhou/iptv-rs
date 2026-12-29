@@ -1,24 +1,30 @@
+# M5 并行验证实例（28001）。不会触碰 28000 生产 iptv-api。
+# 用法：先按 deploy/README.md 跑一次 update 写入 /vol2/1000/docker/iptv-rs/output，再 up -d。
 services:
-  iptv-rs-m2:
-    image: iptv-rs:m2
-    container_name: iptv-rs-m2
+  iptv-rs-m5:
+    image: iptv-rs:m5
+    container_name: iptv-rs-m5
     restart: "no"
     ports:
       - "28001:28001"
     devices:
       - "/dev/dri:/dev/dri"
     group_add:
-      - "44"
-      - "105"
+      - "44"   # 宿主机 video 组
+      - "105"  # 宿主机 render 组
     volumes:
       - /vol2/1000/docker/jellyfin/iptv-api/config:/config:ro
-      - /vol2/1000/docker/jellyfin/iptv-api/output:/output:ro
+      - /vol2/1000/docker/iptv-rs/output:/output
       - /vol2/1000/docker/iptv-rs/runtime:/runtime
     environment:
       TZ: Asia/Shanghai
+      PUBLIC_URL: http://home.lan:28001
       IPTV_RS_RUNTIME_DIR: /runtime
       IPTV_RS_FFMPEG_PATH: /usr/bin/ffmpeg
       IPTV_RS_FFPROBE_PATH: /usr/bin/ffprobe
+      # 生产 config.ini 为 update_startup=True；验证实例先跑完 update 再启动，
+      # 用环境变量覆盖避免启动瞬间再触发一轮约 16 分钟的全量更新。
+      IPTV_RS_UPDATE_STARTUP: "false"
     command:
       - serve
       - --output-dir

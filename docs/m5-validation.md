@@ -185,13 +185,13 @@ sudo docker run -d --name iptv-rs-m5 --restart=no \
 
 ## 5. 发现的问题与差异（未在本次改动）
 
-1. **update 耗时 26m37s（旧 ~14min）**：见 §2.1；`speed_test_limit=0` 时 Rust 固定并发 10，旧 Python 自动取 16。建议正式调度时用 `--concurrency 16`（或后续实现 `performance_mode` 映射），并评估将默认并发提高到 16。
-2. **`/ipv4`、`/ipv6`、`/hls/ipv4*`、`/hls/ipv6*` 兼容路由缺失**：均返回 404，旧 iptv-api 提供这些端点（feature-matrix §2 有记录）。TV 当前主要用 `/m3u`、`/hls/m3u`，但若客户端书签依赖 `/ipv4/m3u` 等，切换前需补齐或确认无调用。
+1. **update 耗时 26m37s（旧 ~14min）**：见 §2.1；原因为 `speed_test_limit=0` 时 Rust 默认并发 10，旧 Python 自动取 16。**后续已处理**：`speed_test_limit=0`/auto 默认并发已提高到 16（`--concurrency` 仍可覆盖），按 16 并发估算完整 update 约 16–17 分钟（未再跑全量，基于并发/超时数量折算）。
+2. **`/ipv4`、`/ipv6`、`/hls/ipv4*`、`/hls/ipv6*` 兼容路由缺失**：原均返回 404。**后续已处理**：已补齐 12 条路由（`/ipv4`、`/ipv6`、`/ipv4/m3u`、`/ipv4/txt`、`/ipv6/m3u`、`/ipv6/txt`、`/hls/ipv4`、`/hls/ipv6`、`/hls/ipv4/m3u`、`/hls/ipv4/txt`、`/hls/ipv6/m3u`、`/hls/ipv6/txt`），从 `--output-dir/ipv4|ipv6/` 读取，content-type 与 PUBLIC_URL 重写同顶层；文件不存在返回 404（所以无有效 IPv6 源时 `/ipv6*` 仍为 404）。
 3. **`ipv6/` 目录未产出**：Rust 按 URL 字面量严格分类，285 个 IPv6 字面量候选全部 timeout/unreachable（运营商内网 IPv6），故 0 有效、不写目录；旧 Python 的 `ipv6/` 88 条多为域名/IPv4 分类产物。IPv6 不可用是环境事实，但输出语义与旧版不同。
 4. **QSV 警告**：每个生产者出现 `incompatible video parameters (5)`，但 5 路并发 + 单分片/30s 解码均 0 错误；湖南卫视出现 1 次输入 AAC decoder 告警 + 1 次 null muxer DTS 单调性警告。建议在 28000 切换前用真实 TV 长时观察 QSV 兼容性。
 5. **5 个新频道无本地台标**（世界地理、女性时尚、宁夏卫视、电视指南、高尔夫网球）：`result.m3u` 回退到 `logo_url=http://home.lan:28000/logo/…`；切到 28000 后 URL 同域无影响，但对应 `/logo/<name>.png` 在 28001/28000 仍会 404，建议补 PNG。
 6. **共享 legacy ID**：凤凰中文/凤凰卫视共用 3 个 URL → 3 个共享 `/hls/<id>.m3u8`，只路由到先出现的频道（凤凰中文）。这是 M2 legacy ID 的既有约束，未改。
-7. **`deploy/compose.28001.yml` 仍是 M5-lite**：引用 `iptv-rs:m2` 和只读生产 output，与本轮 M5 流程（`iptv-rs:m5` + `/vol2/1000/docker/iptv-rs/output` 可写 + `IPTV_RS_UPDATE_STARTUP` 覆盖）不一致，若用 compose 部署需同步更新。
+7. **`deploy/compose.28001.yml` 仍是 M5-lite**：原引用 `iptv-rs:m2` 和只读生产 output。**后续已处理**：`deploy/compose.28001.yml` 已更新为 `iptv-rs:m5` + 独立可写 output/runtime + env；新增 `deploy/compose.28000.yml` 生产切换样例与 `deploy/README.md` 切换/回滚步骤（仅文件，不上线）。
 8. **`update_startup=True`（生产配置）**：直接在 28001/28000 用 `--config-dir` 启动而 `IPTV_RS_UPDATE_STARTUP` 不覆盖，会在启动时触发约 26 分钟全量更新；切换方案需明确是否保留该行为。
 
 ## 6. 是否具备替换 28000 的条件
@@ -199,7 +199,7 @@ sudo docker run -d --name iptv-rs-m5 --restart=no \
 **判断：备选实例已具备进入 28000 切换评审的条件，暂不建议直接切换生产。** 理由：
 
 - 已通过：full update 产出完整（result/m3u/hls/ipv4/EPG/日志/run_state）；28001 `serve` 端点与 content-type 正常；QSV 转码、hold-back=6s、3 个频道起播、30s 解码 0 error、5 路并发与 API 无阻塞、idle 60s 回收均验证通过；EPG 65 频道 + 4335 节目，台标/EPG icon 正常；旧 28000 全程未受影响。
-- 切换前建议完成：① 决定并发（`--concurrency 16`）与 `update_startup` 策略；② 确认电视端是否依赖 `/ipv4`、`/ipv6` 路由（依赖则补路由，否则记录豁免）；③ 更新 `deploy/compose.28001.yml` 到 `iptv-rs:m5` 与独立 output；④ 在 28001 用真实 TV 并行观察 1 个晚高峰（19:00–22:00），重点看 QSV 告警/切源/首播与 28000 产出的差异；⑤ 由 owner 批准后再改 28000（本轮未触碰）。
+- 切换前建议完成：① 决定 `update_startup` 策略（切换前预跑 update 时可用 `IPTV_RS_UPDATE_STARTUP=false`）；② ~~补 `/ipv4`、`/ipv6` 路由~~（后续已补）；③ ~~更新 compose~~（后续已更新并新增 `compose.28000.yml` 样例）；④ 在 28001 用真实 TV 并行观察 1 个晚高峰（19:00–22:00），重点看 QSV 告警/切源/首播与 28000 产出的差异；⑤ 由 owner 批准后再改 28000（本轮未触碰）。
 
 ## 7. 容器、停止与回滚
 

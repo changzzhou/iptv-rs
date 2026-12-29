@@ -1,0 +1,53 @@
+# 28000 生产切换样例（仅文件，不上线；必须 owner 批准后手工执行）。
+# 用途：用 iptv-rs 替换旧 iptv-api 容器，保持 28000 入口、同一份只读 config，
+#       独立 output/runtime；旧 iptv-api 容器停止但保留，用于 5 分钟内回滚。
+# 执行前请先阅读 deploy/README.md 的“28000 生产切换/回滚”章节。
+services:
+  iptv-rs:
+    image: iptv-rs:m5
+    container_name: iptv-rs
+    restart: always
+    ports:
+      - "28000:28001"
+    devices:
+      - "/dev/dri:/dev/dri"
+    group_add:
+      - "44"   # 宿主机 video 组
+      - "105"  # 宿主机 render 组
+    volumes:
+      - /vol2/1000/docker/jellyfin/iptv-api/config:/config:ro
+      - /vol2/1000/docker/iptv-rs/output-prod:/output
+      - /vol2/1000/docker/iptv-rs/runtime-prod:/runtime
+    environment:
+      TZ: Asia/Shanghai
+      PUBLIC_URL: http://home.lan:28000
+      IPTV_RS_RUNTIME_DIR: /runtime
+      IPTV_RS_FFMPEG_PATH: /usr/bin/ffmpeg
+      IPTV_RS_FFPROBE_PATH: /usr/bin/ffprobe
+      # 切换前如已预跑 update 到 /vol2/1000/docker/iptv-rs/output-prod，
+      # 可取消注释以避免首次启动立刻触发全量更新；不改则沿用 config 的 update_startup=True
+      # （与旧 iptv-api 重启即更新的行为一致）。
+      # IPTV_RS_UPDATE_STARTUP: "false"
+    command:
+      - serve
+      - --output-dir
+      - /output
+      - --config-dir
+      - /config
+      - --listen
+      - 0.0.0.0:28001
+      - --public-url
+      - http://home.lan:28000
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null http://127.0.0.1:28001/stat || exit 1
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks:
+      - trim-default
+networks:
+  trim-default:
+    external: true
