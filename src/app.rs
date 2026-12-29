@@ -64,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/runtime", get(routes::api_runtime))
         .route("/api/rtmp/runtime", get(routes::api_runtime))
         .route("/api/runtime/identity", get(routes::api_identity))
+        .route("/api/reload", post(routes::api_reload))
         .route("/stat", get(routes::stat_xml))
         .route("/on_done", post(routes::on_done))
         .fallback(routes::not_found)

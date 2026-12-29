@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 pub use new_settings::CliOverrides;
 
@@ -123,6 +123,20 @@ impl Default for Settings {
             startup_timeout_seconds: 30.0,
         }
     }
+}
+
+/// Reads a legacy INI file's `[Settings]` section without applying M2 mappings.
+/// M3 reuses this parser so `config.ini` and `user_config.ini` have one grammar.
+pub(crate) fn read_legacy_settings(
+    path: &std::path::Path,
+) -> Result<std::collections::HashMap<String, String>> {
+    if !path.exists() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read legacy config {}", path.display()))?;
+    compat::parse_settings_section(&text)
+        .with_context(|| format!("invalid legacy config {}", path.display()))
 }
 
 impl Settings {

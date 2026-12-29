@@ -12,3 +12,4 @@ pub mod domain;
 pub mod hls;
 pub mod http;
 pub mod observability;
+pub mod update;

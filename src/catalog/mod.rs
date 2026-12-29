@@ -96,8 +96,14 @@ impl Catalog {
         } else {
             Vec::new()
         };
+        let m3u_path = output_dir.join("result.m3u");
+        let result_headers = if m3u_path.exists() {
+            parse_result_m3u_headers(&m3u_path)?
+        } else {
+            HashMap::new()
+        };
 
-        Ok(zip_groups(result_groups, hls_groups))
+        Ok(zip_groups(result_groups, hls_groups, &result_headers))
     }
 
     /// Returns all loaded channels in output order.
@@ -149,6 +155,7 @@ struct ResultGroup {
 
 #[derive(Debug, Clone)]
 struct HlsGroup {
+    category: String,
     name: String,
     ids: Vec<String>,
 }
@@ -168,7 +175,7 @@ fn parse_result_txt(path: &Path) -> Result<Vec<ResultGroup>> {
         if let Some((category_part, marker)) = line.rsplit_once(',') {
             if marker.trim() == "#genre#" {
                 category = category_part.trim().to_string();
-                skip_category = category == "更新时间";
+                skip_category = category.contains("更新时间");
                 continue;
             }
         }
@@ -205,11 +212,23 @@ fn parse_result_txt(path: &Path) -> Result<Vec<ResultGroup>> {
 fn parse_hls_txt(path: &Path) -> Result<Vec<HlsGroup>> {
     let text = read_text_file(path)?;
     let mut groups: Vec<HlsGroup> = Vec::new();
-    let mut group_index: HashMap<String, usize> = HashMap::new();
+    let mut group_index: HashMap<(String, String), usize> = HashMap::new();
+    let mut category = String::new();
+    let mut skip_category = false;
 
     for (line_number, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim().trim_start_matches('\u{feff}').trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((category_part, marker)) = line.rsplit_once(',') {
+            if marker.trim() == "#genre#" {
+                category = category_part.trim().to_string();
+                skip_category = category.contains("更新时间");
+                continue;
+            }
+        }
+        if skip_category || line.starts_with('#') {
             continue;
         }
         let Some((name, url)) = line.split_once(',') else {
@@ -222,15 +241,17 @@ fn parse_hls_txt(path: &Path) -> Result<Vec<HlsGroup>> {
             warn!(file = %path.display(), line = line_number + 1, url = %url, "ignoring HLS URL without /hls/<id>.m3u8");
             continue;
         };
-        let index = if let Some(index) = group_index.get(name).copied() {
+        let key = (category.clone(), name.to_string());
+        let index = if let Some(index) = group_index.get(&key).copied() {
             index
         } else {
             let index = groups.len();
             groups.push(HlsGroup {
+                category: category.clone(),
                 name: name.to_string(),
                 ids: Vec::new(),
             });
-            group_index.insert(name.to_string(), index);
+            group_index.insert(key, index);
             index
         };
         groups[index].ids.push(id);
@@ -238,15 +259,87 @@ fn parse_hls_txt(path: &Path) -> Result<Vec<HlsGroup>> {
     Ok(groups)
 }
 
-fn zip_groups(result_groups: Vec<ResultGroup>, hls_groups: Vec<HlsGroup>) -> Catalog {
+fn parse_result_m3u_headers(path: &Path) -> Result<HashMap<String, BTreeMap<String, String>>> {
+    let text = read_text_file(path)?;
+    let mut headers_by_url: HashMap<String, BTreeMap<String, String>> = HashMap::new();
+    let mut pending_headers = BTreeMap::new();
+    let mut expect_url = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}').trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXTINF:") {
+            pending_headers.clear();
+            expect_url = true;
+            continue;
+        }
+        if let Some(option) = line.strip_prefix("#EXTVLCOPT:") {
+            if !expect_url {
+                continue;
+            }
+            if let Some((key, value)) = option.split_once('=') {
+                let key = key.trim();
+                if !key.to_ascii_lowercase().starts_with("http-") {
+                    continue;
+                }
+                let normalized = normalize_m3u_header(key);
+                if !normalized.is_empty() && !value.trim().is_empty() {
+                    pending_headers.insert(normalized, value.trim().to_string());
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if expect_url {
+            let playback_url = strip_extra_info(line).to_string();
+            headers_by_url.insert(playback_url, pending_headers.clone());
+            pending_headers.clear();
+            expect_url = false;
+        }
+    }
+    Ok(headers_by_url)
+}
+
+fn normalize_m3u_header(key: &str) -> String {
+    let key = key.trim().strip_prefix("http-").unwrap_or(key.trim());
+    match key.to_ascii_lowercase().replace(['_', '-'], "").as_str() {
+        "useragent" | "ua" => "User-Agent".to_string(),
+        "referer" | "referrer" => "Referer".to_string(),
+        "origin" => "Origin".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn zip_groups(
+    result_groups: Vec<ResultGroup>,
+    hls_groups: Vec<HlsGroup>,
+    result_headers: &HashMap<String, BTreeMap<String, String>>,
+) -> Catalog {
+    let mut hls_by_exact: HashMap<(String, String), VecDeque<String>> = HashMap::new();
     let mut hls_by_name: HashMap<String, VecDeque<String>> = HashMap::new();
     for group in hls_groups {
-        hls_by_name.entry(group.name).or_default().extend(group.ids);
+        if group.category.is_empty() {
+            hls_by_name.entry(group.name).or_default().extend(group.ids);
+        } else {
+            hls_by_exact
+                .entry((group.category, group.name))
+                .or_default()
+                .extend(group.ids);
+        }
     }
 
     let mut channels = Vec::with_capacity(result_groups.len());
     for group in result_groups {
-        let mut ids = hls_by_name.remove(&group.name).unwrap_or_default();
+        let mut ids = hls_by_exact
+            .remove(&(group.category.clone(), group.name.clone()))
+            .unwrap_or_default();
+        if ids.is_empty() {
+            ids = hls_by_name.remove(&group.name).unwrap_or_default();
+        }
         if ids.len() != group.urls.len() {
             warn!(
                 channel = %group.name,
@@ -259,8 +352,16 @@ fn zip_groups(result_groups: Vec<ResultGroup>, hls_groups: Vec<HlsGroup>) -> Cat
         let mut candidates = Vec::new();
         for (url, expected_id) in group.urls.into_iter().zip(ids.drain(..)) {
             let playback_url = strip_extra_info(&url).to_string();
-            let computed_id =
-                stable_result_id(&playback_url, Vec::<(String, Option<String>)>::new());
+            let headers = result_headers
+                .get(&playback_url)
+                .cloned()
+                .unwrap_or_default();
+            let computed_id = stable_result_id(
+                &playback_url,
+                headers
+                    .iter()
+                    .map(|(key, value)| (key.clone(), Some(value.clone()))),
+            );
             if computed_id != expected_id {
                 warn!(
                     channel = %group.name,
@@ -275,7 +376,7 @@ fn zip_groups(result_groups: Vec<ResultGroup>, hls_groups: Vec<HlsGroup>) -> Cat
                 candidates.push(CandidateSource {
                     id: computed_id,
                     url: playback_url,
-                    headers: BTreeMap::new(),
+                    headers,
                     origin: SourceOrigin::Hls,
                 });
             }
@@ -554,6 +655,70 @@ mod tests {
         assert_eq!(
             catalog.channel_key_for_legacy_id(&valid_id),
             Some(&channel.key)
+        );
+    }
+
+    #[test]
+    fn zips_same_channel_name_across_categories() {
+        let directory = tempdir().expect("temp dir must be created");
+        let first_url = "http://example.com/cctv1.m3u8";
+        let second_url = "http://example.com/cctv1-backup.m3u8";
+        let first_id = stable_result_id(first_url, Vec::<(String, Option<String>)>::new());
+        let second_id = stable_result_id(second_url, Vec::<(String, Option<String>)>::new());
+        fs::write(
+            directory.path().join("result.txt"),
+            format!("央视,#genre#\nCCTV-1,{first_url}\n\n卫视,#genre#\nCCTV-1,{second_url}\n"),
+        )
+        .expect("result fixture must be written");
+        fs::write(
+            directory.path().join("hls.txt"),
+            format!(
+                "央视,#genre#\nCCTV-1,http://home.lan:28000/hls/{first_id}.m3u8\n\n卫视,#genre#\nCCTV-1,http://home.lan:28000/hls/{second_id}.m3u8\n"
+            ),
+        )
+        .expect("hls fixture must be written");
+
+        let catalog = Catalog::load(directory.path(), None).expect("catalog must load");
+        assert_eq!(catalog.channels().len(), 2);
+        assert_eq!(catalog.channels()[0].category, "央视");
+        assert_eq!(catalog.channels()[0].candidates[0].id, first_id);
+        assert_eq!(catalog.channels()[1].category, "卫视");
+        assert_eq!(catalog.channels()[1].candidates[0].id, second_id);
+    }
+
+    #[test]
+    fn reconstructs_header_based_hls_ids_from_result_m3u() {
+        let directory = tempdir().expect("temp dir must be created");
+        let url = "http://example.com/live/header.m3u8";
+        let id = stable_result_id(
+            url,
+            vec![("User-Agent".to_string(), Some("okhttp/4.12".to_string()))],
+        );
+        fs::write(
+            directory.path().join("result.txt"),
+            format!("央视,#genre#\nCCTV-1,{url}\n"),
+        )
+        .expect("result fixture must be written");
+        fs::write(
+            directory.path().join("hls.txt"),
+            format!("CCTV-1,http://home.lan:28000/hls/{id}.m3u8\n"),
+        )
+        .expect("hls fixture must be written");
+        fs::write(
+            directory.path().join("result.m3u"),
+            format!(
+                "#EXTM3U\n#EXTINF:-1 group-title=\"央视\",CCTV-1\n#EXTVLCOPT:http-user-agent=okhttp/4.12\n{url}\n"
+            ),
+        )
+        .expect("m3u fixture must be written");
+
+        let catalog = Catalog::load(directory.path(), None).expect("catalog must load");
+        assert_eq!(catalog.candidate_count(), 1);
+        let candidate = &catalog.channels()[0].candidates[0];
+        assert_eq!(candidate.id, id);
+        assert_eq!(
+            candidate.headers.get("User-Agent").map(String::as_str),
+            Some("okhttp/4.12")
         );
     }
 

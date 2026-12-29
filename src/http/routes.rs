@@ -118,6 +118,7 @@ pub async fn serve_hls_file(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    reload_catalog_if_needed(&state).await;
     if let Some(identifier) = name.strip_suffix(".m3u8") {
         return serve_channel_playlist(&state, identifier).await;
     }
@@ -156,6 +157,7 @@ pub async fn serve_hls_nested_file(
     Path((channel_key, name)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
+    reload_catalog_if_needed(&state).await;
     let Some(sequence) = name
         .strip_suffix(".ts")
         .and_then(|stem| stem.parse::<u64>().ok())
@@ -185,6 +187,12 @@ pub async fn serve_hls_nested_file(
         );
     };
     serve_segment(&state, entry, &headers).await
+}
+
+async fn reload_catalog_if_needed(state: &AppState) {
+    if let Err(error) = state.registry.reload_if_changed().await {
+        tracing::warn!(%error, "failed to reload channel catalog from output files");
+    }
 }
 
 async fn serve_channel_playlist(state: &AppState, identifier: &str) -> Response {
@@ -571,6 +579,35 @@ pub async fn api_identity(
         "build_revision": option_env!("IPTV_RS_BUILD_REVISION").unwrap_or("dev"),
     }))
     .into_response()
+}
+
+/// Handles `POST /api/reload` for loopback operators and local test harnesses.
+pub async fn api_reload(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_loopback_request(peer, &headers) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "loopback_only",
+            "runtime API is restricted to loopback clients",
+        );
+    }
+    match state.registry.reload_now().await {
+        Ok(changed) => Json(json!({
+            "ok": true,
+            "reloaded": changed,
+            "channels": state.registry.catalog().channels().len(),
+            "candidates": state.registry.catalog().candidate_count(),
+        }))
+        .into_response(),
+        Err(error) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "reload_failed",
+            format!("failed to reload output catalog: {error:#}"),
+        ),
+    }
 }
 
 /// Handles `GET /stat` with the empty nginx-rtmp XML compatibility shape.

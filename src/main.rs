@@ -14,6 +14,7 @@ use iptv_rs::catalog::probe::probe_catalog;
 use iptv_rs::compat::ids::stable_result_id;
 use iptv_rs::config::{CliOverrides, Settings, TranscodeMode};
 use iptv_rs::observability::logs::init_logging;
+use iptv_rs::update::{self, SpeedTestMode, UpdateCliOverrides};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -30,6 +31,8 @@ struct Cli {
 enum Command {
     /// Run the HTTP relay server.
     Serve(Box<ServeArgs>),
+    /// Run one subscription update, speed test and result generation cycle.
+    Update(UpdateArgs),
     /// Validate configuration, catalog files and ffmpeg availability.
     CheckConfig(CheckConfigArgs),
     /// Print stable_result_id values for a URL or a loaded catalog.
@@ -125,6 +128,9 @@ struct ServeArgs {
     /// Maximum wait for the first publishable playlist.
     #[arg(long)]
     startup_timeout_seconds: Option<f64>,
+    /// Run one full update before loading the catalog and starting the relay.
+    #[arg(long)]
+    update_on_start: bool,
 }
 
 #[derive(Debug, Args)]
@@ -169,6 +175,28 @@ struct DumpIdsArgs {
     candidates: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+struct UpdateArgs {
+    /// Directory containing config.ini, user_config.ini and source lists.
+    #[arg(long)]
+    config_dir: PathBuf,
+    /// Directory where result files, logs and run_state are written atomically.
+    #[arg(long)]
+    output_dir: PathBuf,
+    /// Override speed_test_mode: full, quick or manual.
+    #[arg(long, value_enum)]
+    mode: Option<SpeedTestMode>,
+    /// Maximum concurrent subscription fetches and speed tests.
+    #[arg(long)]
+    concurrency: Option<usize>,
+    /// Only process template channels matching this glob (supports * and ?).
+    #[arg(long)]
+    channels: Option<String>,
+    /// Run the whole pipeline but do not write any output files.
+    #[arg(long)]
+    dry_run: bool,
+}
+
 #[tokio::main]
 async fn main() {
     init_logging();
@@ -182,6 +210,7 @@ async fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Serve(args) => run_serve(*args).await,
+        Command::Update(args) => run_update_command(args).await,
         Command::CheckConfig(args) => run_check_config(args).await,
         Command::DumpIds(args) => run_dump_ids(args),
     }
@@ -190,6 +219,27 @@ async fn run() -> Result<()> {
 async fn run_serve(args: ServeArgs) -> Result<()> {
     let overrides = SettingsOverrides::from_serve(&args);
     let settings = Settings::load(overrides)?;
+    if args.update_on_start {
+        let config_dir = settings
+            .config_dir
+            .as_deref()
+            .context("--update-on-start requires --config-dir")?;
+        info!(
+            config_dir = %config_dir.display(),
+            output_dir = %settings.output_dir.display(),
+            "running one-shot update before starting relay"
+        );
+        update::run_update(
+            config_dir,
+            &settings.output_dir,
+            UpdateCliOverrides {
+                mode: Some(SpeedTestMode::Full),
+                public_url: settings.public_url.clone(),
+                ..UpdateCliOverrides::default()
+            },
+        )
+        .await?;
+    }
     verify_ffmpeg(&settings.ffmpeg_path).await?;
     let catalog = Catalog::load(&settings.output_dir, settings.candidates_file.as_deref())?;
     if catalog.is_empty() {
@@ -221,6 +271,32 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let serve_result = serve_with_shutdown(listener, state.clone(), shutdown_signal()).await;
     state.shutdown().await;
     serve_result
+}
+
+async fn run_update_command(args: UpdateArgs) -> Result<()> {
+    let report = update::run_update(
+        &args.config_dir,
+        &args.output_dir,
+        UpdateCliOverrides {
+            mode: args.mode,
+            concurrency: args.concurrency,
+            channels: args.channels,
+            dry_run: args.dry_run,
+            public_url: None,
+        },
+    )
+    .await?;
+    let prefix = if report.dry_run { "dry-run" } else { "update" };
+    println!(
+        "{prefix} {}: channels={} urls={} hls_urls={} unmatched={} sources={}",
+        report.run_id,
+        report.summary.channels,
+        report.summary.urls,
+        report.summary.hls_urls,
+        report.unmatched,
+        report.subscription_sources
+    );
+    Ok(())
 }
 
 async fn run_check_config(args: CheckConfigArgs) -> Result<()> {

@@ -2,10 +2,10 @@
 
 用单个 Rust 二进制替换 `iptv-api + nginx-rtmp + patch` 的中转核心。目标是让现有电视端 URL 不变，同时在服务端完成同频道多源候选、健康评分、自动切源、ffmpeg MPEG-TS 分片与 hold-back 缓冲。
 
-- 当前状态：**M2（中转核心）**
+- 当前状态：**M3（更新流水线 + M2 中转核心）**
 - 架构设计：[`DESIGN.md`](DESIGN.md)
 - iptv-api 3.1.0 功能清点：[`docs/feature-matrix.md`](docs/feature-matrix.md)
-- M3/M4（测速、订阅抓取、EPG、台标、Web UI）尚未实现
+- M4（EPG/台标本地化、Web UI、更新调度）尚未实现
 
 ## 环境
 
@@ -27,7 +27,12 @@ cargo build --release
 - `stable_result_id` 生产向量、header 大小写/空白/Unicode 规范化
 - playlist writer：startup 4 片、hold-back 发布边缘、窗口滑动、`MEDIA-SEQUENCE`、`DISCONTINUITY-SEQUENCE`、`EXTINF`、`TARGETDURATION`
 - 健康评分、硬失败、软失败、warmup、切换冷却/上限、失败退避
-- 本地端到端：ffmpeg lavfi 生成源分片 + axum 假 HLS 源，覆盖起播、hold-back、Range 206、同频道多 ID、短停顿不切源、长停顿切源及 `#EXT-X-DISCONTINUITY`、切后分片独立解码、idle 杀进程/重起、copy 与 libx264 转码、3 并发流下管理接口不阻塞以及超限 409
+- alias / `format_name` 规范化（繁简、空格、括号、HD、plus→+、通配符与 `re:` 别名）
+- M3U/TXT 订阅、模板、local、白名单精确/关键字优先级、黑名单子串语义
+- 测速过滤：`resolution_speed_map`、上下分辨率、`sort_by=speed,delay`、白名单置前、`output_urls_limit`、IPv4/IPv6 分桶
+- 输出 golden：`result.txt` / `result.m3u` / `hls.txt` / `hls.m3u`、`tvg-id=别名主名`、logo、`x-tvg-url`、`/hls/<stable_id>.m3u8`
+- 本地端到端更新：axum 假订阅源 + 假 master/media HLS + 假 TS 分片，覆盖 full/quick/manual、inline header 传播、stable id 重载、unmatch 与日志；另验证 `/hls` 请求发现更新 marker 后自动重载 catalog
+- M2 中转端到端：ffmpeg lavfi 生成源分片 + axum 假 HLS 源，覆盖起播、hold-back、Range 206、同频道多 ID、短停顿不切源、长停顿切源及 `#EXT-X-DISCONTINUITY`、切后分片独立解码、idle 杀进程/重起、copy 与 libx264 转码、3 并发流下管理接口不阻塞以及超限 409
 
 ## 快速运行
 
@@ -40,6 +45,60 @@ cargo run --release -- serve \
 ```
 
 默认参数：`segment_seconds=3`、`holdback_seconds=6`、`startup_min_segments=4`、`playlist_window_seconds=60`、`idle_seconds=60`、`max_streams=20`。`--listen` 默认 `0.0.0.0:28001`；生产接管时由 Compose/反向代理映射到 `28000` 即可。
+
+`serve` 默认不自动跑全量更新；需要启动前跑一轮时显式加 `--update-on-start`（同时必须提供 `--config-dir`）：
+
+```bash
+cargo run --release -- serve \
+  --config-dir /path/to/config \
+  --output-dir /path/to/output \
+  --update-on-start
+```
+
+## M3 更新流水线
+
+```bash
+cargo run --release -- update \
+  --config-dir /path/to/config \
+  --output-dir /path/to/output \
+  [--mode full|quick|manual] \
+  [--concurrency N] \
+  [--channels 'CCTV-*'] \
+  [--dry-run]
+```
+
+- `--mode` 覆盖 `speed_test_mode`：`full` 测全部普通候选；`quick` 每频道达到 `speed_test_target`（默认 `output_urls_limit`）后停止；`manual` 只抓取/聚合，不发测速请求。未显式给 `--mode` 时读取配置；`open_speed_test=False` 且无 `speed_test_mode` 时按 `manual`。
+- `--concurrency` 同时控制订阅抓取和测速并发；默认取 `speed_test_limit`（>0），否则 10。
+- `--channels` 是模板频道/主名/`分类/频道名` 的 glob（支持 `*`、`?`、逗号多模式）。
+- `--dry-run` 会跑完整流水线但在任何输出目录写入之前停止（不写结果、日志、run_state 或 reload marker）；仍会访问配置里的订阅源，测试时请使用本地 mock 或关闭订阅。
+
+每轮流程：
+
+1. 读取 `config.ini` + `user_config.ini`（`[Settings]` 覆盖）、`alias.txt`、模板 `source_file`（自动优先 `user_demo.txt`）、`user_subscribe.txt`/`subscribe.txt`、白名单、黑名单和 `local.txt`。
+2. 并发抓取订阅（M3U/TXT，支持每源 UA/Referer/Origin 和 `[WHITELIST]`），按 alias 主名 + `format_name` 规范化匹配模板，未匹配写入 `log/unmatch.*`。
+3. 聚合并按 `stable_result_id(url, headers)` 去重：模板 local、`local.txt`（`$!` 标记白名单）、白名单精确/全局/关键字、订阅源；普通候选应用大小写敏感的黑名单 URL 子串过滤，白名单/HLS 特殊候选绕过并排前。
+4. 测速：HEAD + GET，超时与重定向限制；HLS master 选最高 `BANDWIDTH`，广告/无信号/短 `ENDLIST` 过滤，取 `[-3:-1]` 末尾前两个完整分片，单请求 4 MiB / 2s；缺少分辨率且速度通过最低阈值时调用 `ffprobe` 获取分辨率/fps/codec。
+5. 过滤/排序：`open_filter_speed` + `min_speed` / `resolution_speed_map`，`open_filter_resolution` + `min_resolution` / `max_resolution`，`sort_by`（speed 降、delay 升、resolution 降）；白名单/HLS 置前不测速；按 `origin_type_prefer` 与 IPv4/IPv6 桶排序，最后 `output_urls_limit` 截断。
+6. 原子写输出并更新 `data/catalog.reload`。正在运行的 `serve` 在下一次 `/hls/...` 请求发现 marker 内容变化后重新装载 `result.txt` + `hls.txt`（通过 `result.m3u` 还原 header，继续校验 `stable_result_id`）；也可由 loopback 调用 `POST /api/reload`。
+
+输出文件（均在 `--output-dir`）：
+
+```text
+result.txt, result.m3u             # result.m3u 受 open_m3u_result 控制
+hls.txt, hls.m3u                    # open_rtmp=True 时生成
+ipv4/{result,hls}.{txt,m3u}        # 有 IPv4 结果时
+ipv6/{result,hls}.{txt,m3u}        # 有 IPv6 结果时
+log/result.jsonl
+log/speed_test.jsonl, log/speed_test.log
+log/statistic.jsonl, log/statistic.log
+log/unmatch.jsonl, log/unmatch.log
+log/runtime.jsonl, log/log.log
+log/subscribe/<sanitized-source-url>.txt
+data/run_state.json
+data/catalog.reload
+```
+
+`hls.txt` / `hls.m3u` 使用 `stable_result_id(url, headers)` 生成 `<public_url>/hls/<id>.m3u8`。`public_url` 优先级：环境变量 `PUBLIC_URL` > `config.ini`/`user_config.ini` 的 `public_url` > 默认 `http://home.lan:28000`。`result.m3u`/`hls.m3u` 的 `tvg-id` 使用 alias 主名，`tvg-name` 使用 `format_name` 规范化名，`tvg-logo` 默认来自 `logo_url/<主名>.<logo_type>`（`open_subscribe_logo=True` 时优先订阅 logo），`x-tvg-url` 在 `open_epg=True` 时写入。
 
 验证配置（不写任何生产文件）：
 
@@ -70,14 +129,14 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 
 ## 候选来源
 
-M2 启动时按以下顺序装载：
+`serve` 启动时按以下顺序装载：
 
 1. `--candidates <json>`：测试/手工配置优先。
 2. 否则读取 `--output-dir/result.txt` 和 `--output-dir/hls.txt`：
    - `result.txt` 支持 `分类,#genre#` 段、`频道,URL` 行；
    - `hls.txt` 为 `频道,http://.../hls/<id>.m3u8`；
    - 按频道、按出现顺序 zip URL 与 HLS id；
-   - 重新计算 `stable_result_id(url)`，不匹配的候选跳过并写 `warn` 日志。
+   - 若存在 `result.m3u`，从中恢复每个 URL 的 `#EXTVLCOPT:http-*` header 后重新计算 `stable_result_id(url, headers)`；不匹配的候选跳过并写 `warn` 日志。
 
 `--candidates` 支持三种 JSON 形状：
 
@@ -117,6 +176,7 @@ M2 启动时按以下顺序装载：
 | `POST /on_done` | 兼容空 200 |
 | `GET /api/runtime`、`GET /api/rtmp/runtime` | **仅 loopback**，返回 active/starting、每频道 active source、健康分、切换次数、buffer occupancy、idle 剩余、producer pid |
 | `GET /api/runtime/identity` | 仅 loopback 的进程/版本信息 |
+| `POST /api/reload` | **仅 loopback**，立即重新装载 `result.txt`/`hls.txt` catalog |
 | 其它 | 404 JSON |
 
 静态文件响应时，会把文件内的 `http://home.lan:28000` 重写为 `--public-url`/`PUBLIC_URL`（用于 28001 并行验证）。
@@ -161,7 +221,23 @@ M2 启动时按以下顺序装载：
 4. 环境变量
 5. CLI 参数
 
-旧 INI 当前映射：`rtmp_idle_timeout`、`rtmp_max_streams`、`rtmp_transcode_mode`、`public_url`。
+旧 INI M2 映射：`rtmp_idle_timeout`、`rtmp_max_streams`、`rtmp_transcode_mode`、`public_url`。
+
+M3 `update` 额外读取的常见 key：
+
+```text
+source_file, local_file, output_urls_limit/urls_limit
+open_local, open_subscribe, open_unmatch_category, open_empty_category
+open_update_time, update_time_position, open_url_info, open_m3u_result
+speed_test_mode, open_speed_test, speed_test_limit, speed_test_target, quick_test_target
+speed_test_timeout, open_filter_speed, open_filter_resolution, open_filter_ad, open_supply
+min_resolution, max_resolution, min_speed, resolution_speed_map, sort_by
+ipv6_support, ipv_type, ipv_type_prefer, origin_type_prefer
+open_epg, logo_url, logo_type, open_subscribe_logo, open_rtmp
+open_headers, user_agent, request_timeout
+```
+
+M3 额外环境变量：`PUBLIC_URL`、`IPTV_RS_UPDATE_MODE`、`IPTV_RS_UPDATE_CONCURRENCY`、`IPTV_RS_FFPROBE_PATH`。更新流水线读取 `config.ini`/`user_config.ini` 时同样要求存在 `[Settings]`（文件存在但 section 缺失会 fail-fast）。
 
 `iptv-rs.toml` 示例：
 
@@ -224,14 +300,17 @@ IPTV_RS_RUNTIME_DIR
 
 完整 CLI 帮助：`cargo run -- serve --help`。
 
-## 已知限制（M2 范围）
+## 已知差异与未做项（M3 范围）
 
-- **未做 M3+**：不做订阅抓取、测速排序、黑名单/白名单/历史/冻结数据库、`result.txt` 生成、EPG、logo、Web UI、更新调度。
-- `result.txt/hls.txt` 的直接装载假设同频道名在 hls.txt 中可唯一匹配；同名跨分类在 M3 完整 catalog 中处理。
-- `auto` 转码模式在 M2 选择 normalize；没有基于源 codec/分辨率/UA 的自动 profile 判定。
-- 只做 cold switch，没有 warm standby 并发双拉；切源时旧 hold-back 缓冲可继续对外提供，但新源首片到达前没有并发备用。
-- 没有 `hls/ipv4*`、`ipv6*`、EPG/logo 路由和旧日志接口；M2 只覆盖中转与兼容结果文件。
-- 直播切源间隔由 ffmpeg/HLS 刷新和 hold-back 决定；不是 LL-HLS。
-- 尚未做 M3/M5 的真实 NAS 源长时运行、20 路 QSV 压测和 7 天稳定性验证；本地端到端测试使用小分辨率假源。
-- `check-config --probe` 会真实访问候选 URL；默认 `check-config` 不访问网络。
+- **未做 M4**：不下载/解析 EPG，不抓取或刷新本地台标，不提供 `/epg/*`、`/logo/*`、Web UI 或定时调度。`open_epg` 仅决定 M3U 是否写 `x-tvg-url`；`logo_url` 写进 M3U 但本轮不下载文件。
+- **与 iptv-api 3.1.0 的非字节级差异**：结果/日志结构兼容消费端字段，但行顺序、空白、`statistic.log` 中文文案与 JSON 字段集合不保证逐字节一致；`result.m3u` 的 `tvg-name` 使用规范化名。
+- **历史与冻结**：未实现 `open_history` 的 `cache.gz`/`frozen.gz`、SQLite `channel_results.db`/`rtmp.db`；每轮只使用本轮抓取/白名单/local 候选。
+- **未匹配分类**：`open_unmatch_category` 目前不会把未匹配频道输出到 result；未匹配记录始终写 `log/unmatch.*`。
+- **测速细节**：广告过滤使用无信号/广告/default_video/cctv_off 以及短 `ENDLIST` 规则；未实现截图、按 host 测速缓存、`open_auto_disable_source`、`location`/`isp` 精确归属地/运营商探测；`speed_mib_s` 为 2s/4MiB 窗口采样估算。
+- **本地源范围**：加载模板 URL 与 `local.txt`，未扫描 `config/local/` 目录文件。
+- **ffprobe**：仅在 HLS 未给分辨率且速度达到阈值时调用；直链无分辨率时也会尝试。只记录宽高、fps、video/audio codec，不执行截图。
+- **时间**：`open_update_time` 使用进程本地时区（生产 `Asia/Shanghai`），未读取 `time_zone` 做跨时区换算。
+- **重载**：更新后下一条 `/hls/...` 请求会换掉旧 catalog 中的 actor；有活跃流的频道可能短暂重起（M5 生产切换前应再做无损热更新）。
+- `serve` 默认不自动调度更新；`--update-on-start` 只跑一轮。`check-config --probe` 与 `update` 会真实访问配置的 URL；本地测试只使用 axum mock。
+- M2 中转自身限制仍保留：cold switch（无 warm standby）、默认 `auto` 选择 normalize、无 LL-HLS、尚未做 NAS 上 20 路 QSV/7 天稳定性验证。
 - `source_url` 中 `$` 后的扩展信息按上游语义截断，不进入 ID 和 ffmpeg 输入。

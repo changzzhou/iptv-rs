@@ -32,7 +32,7 @@ pub(super) fn apply_ini(settings: &mut Settings, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn parse_settings_section(text: &str) -> Result<HashMap<String, String>> {
+pub(super) fn parse_settings_section(text: &str) -> Result<HashMap<String, String>> {
     let mut values = HashMap::new();
     let mut in_settings = false;
     let mut saw_settings = false;
