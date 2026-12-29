@@ -1,0 +1,400 @@
+//! iptv-rs M2 relay command-line entry point.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use serde_json::json;
+use tokio::net::TcpListener;
+use tracing::{info, warn};
+
+use iptv_rs::app::{AppState, serve_with_shutdown, shutdown_signal};
+use iptv_rs::catalog::Catalog;
+use iptv_rs::catalog::probe::probe_catalog;
+use iptv_rs::compat::ids::stable_result_id;
+use iptv_rs::config::{CliOverrides, Settings, TranscodeMode};
+use iptv_rs::observability::logs::init_logging;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "iptv-rs",
+    version,
+    about = "Rust relay core for iptv-api: per-channel actors, hold-back and source failover"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the HTTP relay server.
+    Serve(Box<ServeArgs>),
+    /// Validate configuration, catalog files and ffmpeg availability.
+    CheckConfig(CheckConfigArgs),
+    /// Print stable_result_id values for a URL or a loaded catalog.
+    DumpIds(DumpIdsArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+struct CommonArgs {
+    /// Directory containing result.txt, hls.txt and static outputs.
+    #[arg(long)]
+    output_dir: PathBuf,
+    /// Optional directory containing legacy INI files and iptv-rs.toml.
+    #[arg(long)]
+    config_dir: Option<PathBuf>,
+    /// Optional JSON candidates file used instead of result.txt/hls.txt.
+    #[arg(long)]
+    candidates: Option<PathBuf>,
+    /// Override the runtime HLS directory (defaults to a unique temp dir).
+    #[arg(long)]
+    runtime_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ServeArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+    /// HTTP listen address.
+    #[arg(long, default_value = "0.0.0.0:28001")]
+    listen: std::net::SocketAddr,
+    /// Public base URL used to rewrite http://home.lan:28000 in served files.
+    #[arg(long)]
+    public_url: Option<String>,
+    /// Target segment length in seconds.
+    #[arg(long)]
+    segment_seconds: Option<f64>,
+    /// Publication delay behind the newest completed segment.
+    #[arg(long)]
+    holdback_seconds: Option<f64>,
+    /// Number of startup segments required before the first playlist.
+    #[arg(long)]
+    startup_min_segments: Option<usize>,
+    /// HLS playlist sliding window in seconds.
+    #[arg(long, alias = "playlist-window")]
+    playlist_window_seconds: Option<f64>,
+    /// Idle stop timeout in seconds.
+    #[arg(long)]
+    idle_seconds: Option<f64>,
+    /// Maximum active and starting producers.
+    #[arg(long)]
+    max_streams: Option<usize>,
+    /// Soft-switch cooldown in seconds.
+    #[arg(long)]
+    switch_cooldown_seconds: Option<f64>,
+    /// Maximum automatic switches in the rolling window.
+    #[arg(long)]
+    max_auto_switches: Option<usize>,
+    /// Rolling window for the automatic switch cap.
+    #[arg(long)]
+    auto_switch_window_seconds: Option<f64>,
+    /// Hard timeout for the first segment.
+    #[arg(long)]
+    first_segment_timeout_seconds: Option<f64>,
+    /// Hard timeout without any media progress.
+    #[arg(long)]
+    stall_timeout_seconds: Option<f64>,
+    /// Warmup grace before soft health decisions.
+    #[arg(long)]
+    warmup_seconds: Option<f64>,
+    /// Health score sliding window.
+    #[arg(long)]
+    health_window_seconds: Option<f64>,
+    /// Grace time before an evicted segment file is removed.
+    #[arg(long)]
+    segment_retention_seconds: Option<f64>,
+    /// Video profile: auto, copy or normalize.
+    #[arg(long)]
+    transcode_mode: Option<TranscodeMode>,
+    /// ffmpeg executable path.
+    #[arg(long)]
+    ffmpeg: Option<PathBuf>,
+    /// ffprobe executable path.
+    #[arg(long)]
+    ffprobe: Option<PathBuf>,
+    /// Ask ffmpeg to read inputs at native rate.
+    #[arg(long, conflicts_with = "no_realtime")]
+    input_realtime: bool,
+    /// Disable ffmpeg -re for test sources that already self-pace.
+    #[arg(long, conflicts_with = "input_realtime")]
+    no_realtime: bool,
+    /// Producer manifest polling interval.
+    #[arg(long)]
+    poll_interval_ms: Option<u64>,
+    /// Maximum wait for the first publishable playlist.
+    #[arg(long)]
+    startup_timeout_seconds: Option<f64>,
+}
+
+#[derive(Debug, Args)]
+struct CheckConfigArgs {
+    /// Directory containing result.txt, hls.txt and static outputs.
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+    /// Optional directory containing legacy INI files and iptv-rs.toml.
+    #[arg(long)]
+    config_dir: Option<PathBuf>,
+    /// Optional JSON candidates file used instead of result.txt/hls.txt.
+    #[arg(long)]
+    candidates: Option<PathBuf>,
+    /// Override the runtime HLS directory (defaults to a unique temp dir).
+    #[arg(long)]
+    runtime_dir: Option<PathBuf>,
+    #[arg(long, default_value = "0.0.0.0:28001")]
+    listen: std::net::SocketAddr,
+    #[arg(long)]
+    public_url: Option<String>,
+    /// Fetch and parse every configured source playlist.
+    #[arg(long)]
+    probe: bool,
+    /// Print the summary as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DumpIdsArgs {
+    /// Compute one stable_result_id and print it.
+    #[arg(long)]
+    url: Option<String>,
+    /// Header in `Name: value` form (repeatable, used with --url).
+    #[arg(long = "header", value_name = "NAME:VALUE")]
+    headers: Vec<String>,
+    /// Catalog directory when dumping all candidates.
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+    /// Candidates JSON file when dumping all candidates.
+    #[arg(long)]
+    candidates: Option<PathBuf>,
+}
+
+#[tokio::main]
+async fn main() {
+    init_logging();
+    if let Err(error) = run().await {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Serve(args) => run_serve(*args).await,
+        Command::CheckConfig(args) => run_check_config(args).await,
+        Command::DumpIds(args) => run_dump_ids(args),
+    }
+}
+
+async fn run_serve(args: ServeArgs) -> Result<()> {
+    let overrides = SettingsOverrides::from_serve(&args);
+    let settings = Settings::load(overrides)?;
+    verify_ffmpeg(&settings.ffmpeg_path).await?;
+    let catalog = Catalog::load(&settings.output_dir, settings.candidates_file.as_deref())?;
+    if catalog.is_empty() {
+        warn!(
+            output_dir = %settings.output_dir.display(),
+            "catalog is empty; the server will start but every /hls channel will return 404"
+        );
+    }
+
+    let listen = settings.listen;
+    let output_dir = settings.output_dir.clone();
+    let max_streams = settings.max_streams;
+    let catalog_channels = catalog.channels().len();
+    let catalog_candidates = catalog.candidate_count();
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("failed to bind listen address {listen}"))?;
+    let state = AppState::new(settings, catalog).await?;
+    info!(
+        %listen,
+        output_dir = %output_dir.display(),
+        channels = catalog_channels,
+        candidates = catalog_candidates,
+        max_streams,
+        runtime_dir = %state.registry.runtime_dir().display(),
+        "iptv-rs relay listening"
+    );
+
+    let serve_result = serve_with_shutdown(listener, state.clone(), shutdown_signal()).await;
+    state.shutdown().await;
+    serve_result
+}
+
+async fn run_check_config(args: CheckConfigArgs) -> Result<()> {
+    let overrides = SettingsOverrides::from_check(&args);
+    let settings = Settings::load(overrides)?;
+    verify_ffmpeg(&settings.ffmpeg_path).await?;
+    let catalog = Catalog::load(&settings.output_dir, settings.candidates_file.as_deref())?;
+
+    let summary = json!({
+        "listen": settings.listen.to_string(),
+        "output_dir": settings.output_dir,
+        "config_dir": settings.config_dir,
+        "public_url": settings.public_url,
+        "channels": catalog.channels().len(),
+        "candidates": catalog.candidate_count(),
+        "max_streams": settings.max_streams,
+        "idle_seconds": settings.idle_seconds,
+        "segment_seconds": settings.segment_seconds,
+        "holdback_seconds": settings.holdback_seconds,
+        "startup_min_segments": settings.startup_min_segments,
+        "playlist_window_seconds": settings.playlist_window_seconds,
+        "transcode_mode": settings.transcode_mode.to_string(),
+        "ffmpeg": settings.ffmpeg_path,
+    });
+
+    if args.probe {
+        let probes = probe_catalog(&catalog).await;
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "config": summary, "probes": probes }))?
+            );
+        } else {
+            print_settings_summary(&settings, &catalog);
+            for probe in &probes {
+                println!(
+                    "PROBE\t{}\t{}\t{}\t{}",
+                    probe.channel,
+                    probe.id,
+                    probe.playlist_kind.as_deref().unwrap_or("error"),
+                    probe.error.as_deref().unwrap_or("ok")
+                );
+            }
+        }
+    } else if args.json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        print_settings_summary(&settings, &catalog);
+    }
+    Ok(())
+}
+
+fn print_settings_summary(settings: &Settings, catalog: &Catalog) {
+    println!("listen: {}", settings.listen);
+    println!("output_dir: {}", settings.output_dir.display());
+    println!(
+        "config_dir: {}",
+        settings
+            .config_dir
+            .as_ref()
+            .map_or_else(|| "-".to_string(), |path| path.display().to_string())
+    );
+    println!(
+        "public_url: {}",
+        settings.public_url.as_deref().unwrap_or("-")
+    );
+    println!("channels: {}", catalog.channels().len());
+    println!("candidates: {}", catalog.candidate_count());
+    println!("max_streams: {}", settings.max_streams);
+    println!("idle_seconds: {}", settings.idle_seconds);
+    println!(
+        "hls: segment={}s holdback={}s startup={} window={}s",
+        settings.segment_seconds,
+        settings.holdback_seconds,
+        settings.startup_min_segments,
+        settings.playlist_window_seconds
+    );
+    println!("transcode_mode: {}", settings.transcode_mode);
+    println!("ffmpeg: {}", settings.ffmpeg_path.display());
+}
+
+fn run_dump_ids(args: DumpIdsArgs) -> Result<()> {
+    if let Some(url) = args.url {
+        let headers = args
+            .headers
+            .into_iter()
+            .map(|header| {
+                let (key, value) = header
+                    .split_once(':')
+                    .or_else(|| header.split_once('='))
+                    .with_context(|| format!("header must be NAME:VALUE, got {header:?}"))?;
+                Ok((key.to_string(), Some(value.to_string())))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        println!("{}", stable_result_id(&url, headers));
+        return Ok(());
+    }
+
+    let output_dir = args.output_dir.unwrap_or_else(|| PathBuf::from("output"));
+    let catalog = Catalog::load(&output_dir, args.candidates.as_deref())?;
+    for channel in catalog.channels() {
+        for candidate in &channel.candidates {
+            println!("{}\t{}\t{}", channel.key, candidate.id, candidate.url);
+        }
+    }
+    Ok(())
+}
+
+async fn verify_ffmpeg(ffmpeg_path: &Path) -> Result<()> {
+    let output = tokio::process::Command::new(ffmpeg_path)
+        .arg("-version")
+        .output()
+        .await
+        .with_context(|| format!("failed to execute ffmpeg at {}", ffmpeg_path.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "ffmpeg at {} failed -version: {}",
+            ffmpeg_path.display(),
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+struct SettingsOverrides;
+
+impl SettingsOverrides {
+    fn from_serve(args: &ServeArgs) -> CliOverrides {
+        CliOverrides {
+            config_dir: args.common.config_dir.clone(),
+            output_dir: Some(args.common.output_dir.clone()),
+            candidates_file: args.common.candidates.clone(),
+            runtime_dir: args.common.runtime_dir.clone(),
+            listen: Some(args.listen),
+            public_url: args.public_url.clone(),
+            segment_seconds: args.segment_seconds,
+            holdback_seconds: args.holdback_seconds,
+            startup_min_segments: args.startup_min_segments,
+            playlist_window_seconds: args.playlist_window_seconds,
+            idle_seconds: args.idle_seconds,
+            max_streams: args.max_streams,
+            switch_cooldown_seconds: args.switch_cooldown_seconds,
+            max_auto_switches: args.max_auto_switches,
+            auto_switch_window_seconds: args.auto_switch_window_seconds,
+            first_segment_timeout_seconds: args.first_segment_timeout_seconds,
+            stall_timeout_seconds: args.stall_timeout_seconds,
+            warmup_seconds: args.warmup_seconds,
+            health_window_seconds: args.health_window_seconds,
+            segment_retention_seconds: args.segment_retention_seconds,
+            transcode_mode: args.transcode_mode,
+            ffmpeg_path: args.ffmpeg.clone(),
+            ffprobe_path: args.ffprobe.clone(),
+            input_realtime: if args.input_realtime {
+                Some(true)
+            } else if args.no_realtime {
+                Some(false)
+            } else {
+                None
+            },
+            poll_interval_ms: args.poll_interval_ms,
+            startup_timeout_seconds: args.startup_timeout_seconds,
+        }
+    }
+
+    fn from_check(args: &CheckConfigArgs) -> CliOverrides {
+        CliOverrides {
+            config_dir: args.config_dir.clone(),
+            output_dir: args.output_dir.clone(),
+            candidates_file: args.candidates.clone(),
+            runtime_dir: args.runtime_dir.clone(),
+            listen: Some(args.listen),
+            public_url: args.public_url.clone(),
+            ..CliOverrides::default()
+        }
+    }
+}

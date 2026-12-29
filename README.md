@@ -1,9 +1,237 @@
 # iptv-rs
 
-Rust rewrite of the iptv-api deployment on the fnOS NAS: multi-source aggregation,
-automatic source failover, jitter-buffered HLS relay, channel/source catalog, probing.
+用单个 Rust 二进制替换 `iptv-api + nginx-rtmp + patch` 的中转核心。目标是让现有电视端 URL 不变，同时在服务端完成同频道多源候选、健康评分、自动切源、ffmpeg MPEG-TS 分片与 hold-back 缓冲。
 
-- Goal: single binary replacing iptv-api + nginx-rtmp + local patches, TV-facing URLs unchanged
-  (`http://home.lan:28000/hls/m3u`, `/m3u`, `/epg/epg.gz`, `/logo/*`, ...).
-- Status: M1 (design / feature parity inventory)
-- Design doc: `DESIGN.md`
+- 当前状态：**M2（中转核心）**
+- 架构设计：[`DESIGN.md`](DESIGN.md)
+- iptv-api 3.1.0 功能清点：[`docs/feature-matrix.md`](docs/feature-matrix.md)
+- M3/M4（测速、订阅抓取、EPG、台标、Web UI）尚未实现
+
+## 环境
+
+- Rust（`rust-version = 1.85`；本地已用当前 stable 工具链验证）
+- `/usr/local/bin/ffmpeg` 与 `/usr/local/bin/ffprobe`（7.1.1 已验证；其他近期版本可用）
+- macOS / Linux。Linux 上会先对 `h264_qsv` 做 smoke test，失败自动回退 `libx264`
+
+## 构建和测试
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo build --release
+```
+
+`cargo test` 包含：
+
+- `stable_result_id` 生产向量、header 大小写/空白/Unicode 规范化
+- playlist writer：startup 4 片、hold-back 发布边缘、窗口滑动、`MEDIA-SEQUENCE`、`DISCONTINUITY-SEQUENCE`、`EXTINF`、`TARGETDURATION`
+- 健康评分、硬失败、软失败、warmup、切换冷却/上限、失败退避
+- 本地端到端：ffmpeg lavfi 生成源分片 + axum 假 HLS 源，覆盖起播、hold-back、Range 206、同频道多 ID、短停顿不切源、长停顿切源及 `#EXT-X-DISCONTINUITY`、切后分片独立解码、idle 杀进程/重起、copy 与 libx264 转码、3 并发流下管理接口不阻塞以及超限 409
+
+## 快速运行
+
+```bash
+cargo run --release -- serve \
+  --output-dir /path/to/output \
+  --listen 0.0.0.0:28001 \
+  --public-url http://home.lan:28001 \
+  --config-dir /path/to/config
+```
+
+默认参数：`segment_seconds=3`、`holdback_seconds=6`、`startup_min_segments=4`、`playlist_window_seconds=60`、`idle_seconds=60`、`max_streams=20`。`--listen` 默认 `0.0.0.0:28001`；生产接管时由 Compose/反向代理映射到 `28000` 即可。
+
+验证配置（不写任何生产文件）：
+
+```bash
+cargo run --release -- check-config \
+  --output-dir /path/to/output \
+  --config-dir /path/to/config
+
+# 额外抓取并解析每个候选 HLS playlist，打印类型和分片数
+cargo run --release -- check-config \
+  --output-dir /path/to/output \
+  --config-dir /path/to/config \
+  --probe --json
+```
+
+校验 ID 向量或导出候选 ID：
+
+```bash
+cargo run --release -- dump-ids \
+  --url 'http://122.136.195.178:8085/hls/1/index.m3u8'
+# 2db641b54bb7f1bef9abc43f
+
+cargo run --release -- dump-ids --output-dir /path/to/output
+# <channel_key>\t<stable_result_id>\t<url>
+```
+
+`--version` 由 clap 提供：`cargo run --release -- --version`。
+
+## 候选来源
+
+M2 启动时按以下顺序装载：
+
+1. `--candidates <json>`：测试/手工配置优先。
+2. 否则读取 `--output-dir/result.txt` 和 `--output-dir/hls.txt`：
+   - `result.txt` 支持 `分类,#genre#` 段、`频道,URL` 行；
+   - `hls.txt` 为 `频道,http://.../hls/<id>.m3u8`；
+   - 按频道、按出现顺序 zip URL 与 HLS id；
+   - 重新计算 `stable_result_id(url)`，不匹配的候选跳过并写 `warn` 日志。
+
+`--candidates` 支持三种 JSON 形状：
+
+```json
+[
+  {
+    "channel": "CCTV-1",
+    "category": "央视",
+    "sources": [
+      {"url": "http://example.com/live.m3u8"},
+      {
+        "url": "http://backup.example.com/live.m3u8",
+        "headers": {"User-Agent": "okhttp/4.12"}
+      }
+    ]
+  }
+]
+```
+
+也可以使用 `{"channels": [...]}`、单频道对象、`{"CCTV-1": ["http://...", {"url": "http://...", "headers": {...}}]}`，或最简的 `{"CCTV-1": "http://..."}` / `[{"channel": "CCTV-1", "url": "http://..."}]`。候选的 `id` 可省略（自动计算）；如果显式提供但和 `stable_result_id` 不一致，会被跳过并记录警告。
+
+## HTTP 路由
+
+| 路由 | 说明 |
+|---|---|
+| `GET /hls/<legacy_id>.m3u8` | 兼容入口。**同一频道的所有候选 id 都映射到同一个频道 actor**，返回服务自己生成的 hold-back playlist |
+| `GET /hls/<legacy_id>.ts` | 兼容 TS 入口，返回该频道最近已发布分片，支持 Range |
+| `GET /hls/<channel_key>-<seq>.ts` | playlist 内使用的稳定分片 URI，支持 200/206/416、`Accept-Ranges: bytes`、`Cache-Control: no-cache` |
+| `GET /hls/<channel_key>/<seq>.ts` | 备用嵌套分片路径 |
+| `GET /m3u` | 读取 `output-dir/result.m3u` |
+| `GET /hls/m3u` | 读取 `output-dir/hls.m3u` |
+| `GET /txt` | 读取 `output-dir/result.txt` |
+| `GET /hls` | 优先 `hls.m3u`，否则 `hls.txt` |
+| `GET /hls/txt` | 读取 `output-dir/hls.txt` |
+| `GET /content` | 兼容内联结果 |
+| `GET /stat` | 返回空 `<rtmp/>` XML |
+| `POST /on_done` | 兼容空 200 |
+| `GET /api/runtime`、`GET /api/rtmp/runtime` | **仅 loopback**，返回 active/starting、每频道 active source、健康分、切换次数、buffer occupancy、idle 剩余、producer pid |
+| `GET /api/runtime/identity` | 仅 loopback 的进程/版本信息 |
+| 其它 | 404 JSON |
+
+静态文件响应时，会把文件内的 `http://home.lan:28000` 重写为 `--public-url`/`PUBLIC_URL`（用于 28001 并行验证）。
+
+## 频道 actor 与中转行为
+
+- 每频道一个 actor mailbox；HTTP handler 不直接启动/杀死 ffmpeg。
+- 状态：`Idle → Starting → Buffering → Playing → Switching → Stopping`，失败且无可用源时为 `FailedIdle`。
+- 每 active 源一个 ffmpeg 子进程，使用独立 attempt 目录与 `segment` muxer 输出 3s（可配）MPEG-TS；通过 ffmpeg 的 live m3u8 manifest 发现**已关闭的完整分片**。
+- 分片以原子 rename 移入 `<runtime>/hls/<channel_key>/segments/`，内存只保留索引，文件由 HTTP 以流式 body 返回。
+- `copy`：`-c:v copy -bsf:v dump_extra -c:a aac -b:a 128k -ac 2`
+- `normalize`：Linux 先用 `h264_qsv -bf 0 -forced_idr 1` smoke test；失败或其它平台使用 `libx264`；统一 AAC 2ch。M2 的 `auto` 选择 normalize，以避免不同候选 codec 混用；需要显式 copy 时用 `--transcode-mode copy`。
+- ffmpeg stderr 不再丢到 `/dev/null`，每条写入 tracing 日志（`iptv_rs::ffmpeg`）。
+- 每个 producer 使用进程组启动；停止时先 `SIGTERM`，2s 后 `SIGKILL` 进程组，避免 shell/子进程泄漏。
+
+### 健康评分与切源
+
+- 指标：分片墙钟间隔、media delivery、吞吐 goodput、stall/overdue、jitter、error rate（α=0.2 EWMA + 15s 窗口）。
+- 健康分：DESIGN §3.2 的 `delivery 40% + goodput 20% + stall 20% + jitter 10% + error 10%`。
+- 硬失败：首片超时（默认 8s）、连续无媒体/进度（默认 6s）、连续 2 次错误、明确的 403/404/5xx、或 overdue 且缓冲不足。
+- 软失败：warmup（10s）结束后 15s 窗口分数持续低于 55 两个窗口，或 delivery 低于 0.85 持续一个窗口。
+- 稳定控制：软切源冷却 30s；10 分钟最多 3 次自动切（硬失败不被软上限阻断）；失败源按 5s、15s、60s、120s…最多 24h 退避冻结。
+- 当前 M2 为 cold switch（每次只跑一个 producer）；warm standby 的接口位置保留在 `hls/channel_actor.rs` 和 DESIGN 中。
+
+### hold-back playlist
+
+- 默认先攒 `startup_min_segments=4`（约 12s）后发布最旧 2 片，保持 6s 发布延迟。
+- 发布边缘同时受最新媒体时间与墙钟 age 约束：源停顿时，缓冲中的 held-back 分片会按时钟释放，避免客户端立刻断流。
+- `MEDIA-SEQUENCE` 单调递增；切源/重新建 encoder 后首片前写 `#EXT-X-DISCONTINUITY`；分片滑出窗口时递增 `EXT-X-DISCONTINUITY-SEQUENCE`。
+- 每个候选 producer 独立 reset timestamps，不把一个源的 TS 字节与另一个源直接拼成一个连续 PTS 时间轴。
+- `TARGETDURATION = ceil(max EXTINF)`，playlist 为 `#EXT-X-VERSION:3`。
+- 冷切源或检测到超过 `1.5 × segment_seconds` 的源间隔后，本次会话会关闭额外 hold-back 延迟，避免在旧缓冲耗尽后再叠加 6s 等待；idle 后重新起播会恢复 hold-back。
+- `--holdback-seconds 0` 可用于对照测试（仍会等待 `startup_min_segments`）。
+
+## 配置项
+
+优先级（后者覆盖前者）：
+
+1. 内置默认值
+2. `--config-dir/iptv-rs.toml`（可选）
+3. `--config-dir/config.ini` → `user_config.ini`（只读，`[Settings]` 缺失 fail-fast）
+4. 环境变量
+5. CLI 参数
+
+旧 INI 当前映射：`rtmp_idle_timeout`、`rtmp_max_streams`、`rtmp_transcode_mode`、`public_url`。
+
+`iptv-rs.toml` 示例：
+
+```toml
+[hls]
+segment_seconds = 3.0
+holdback_seconds = 6.0
+startup_min_segments = 4
+playlist_window_seconds = 60.0
+idle_seconds = 60.0
+max_active_producers = 20
+switch_cooldown_seconds = 30.0
+max_auto_switches = 3
+auto_switch_window_seconds = 600.0
+segment_retention_seconds = 10.0
+transcode_mode = "auto" # auto | copy | normalize
+
+[health]
+first_segment_timeout_seconds = 8.0
+stall_timeout_seconds = 6.0
+warmup_seconds = 10.0
+health_window_seconds = 15.0
+
+[runtime]
+ffmpeg_path = "/usr/local/bin/ffmpeg"
+ffprobe_path = "/usr/local/bin/ffprobe"
+input_realtime = true
+poll_interval_ms = 100
+startup_timeout_seconds = 30.0
+```
+
+常用环境变量（均有对应 CLI 参数）：
+
+```text
+PUBLIC_URL, PUBLIC_DOMAIN, PUBLIC_PORT
+PUBLIC_URL=http://home.lan:28001
+IPTV_RS_SEGMENT_SECONDS
+IPTV_RS_HOLDBACK_SECONDS
+IPTV_RS_STARTUP_MIN_SEGMENTS
+IPTV_RS_PLAYLIST_WINDOW_SECONDS
+IPTV_RS_IDLE_SECONDS, RTMP_IDLE_TIMEOUT
+IPTV_RS_MAX_ACTIVE_PRODUCERS, RTMP_MAX_STREAMS
+IPTV_RS_SWITCH_COOLDOWN_SECONDS
+IPTV_RS_MAX_AUTO_SWITCHES
+IPTV_RS_AUTO_SWITCH_WINDOW_SECONDS
+IPTV_RS_FIRST_SEGMENT_TIMEOUT_SECONDS
+IPTV_RS_STALL_TIMEOUT_SECONDS
+IPTV_RS_WARMUP_SECONDS
+IPTV_RS_HEALTH_WINDOW_SECONDS
+IPTV_RS_SEGMENT_RETENTION_SECONDS
+IPTV_RS_TRANSCODE_MODE, RTMP_TRANSCODE_MODE
+IPTV_RS_FFMPEG_PATH, IPTV_RS_FFPROBE_PATH
+IPTV_RS_INPUT_REALTIME
+IPTV_RS_POLL_INTERVAL_MS
+IPTV_RS_STARTUP_TIMEOUT_SECONDS
+IPTV_RS_RUNTIME_DIR
+```
+
+为便于测试，也接受不带前缀的短名：`SEGMENT_SECONDS`、`HOLDBACK_SECONDS`、`STARTUP_MIN_SEGMENTS`、`PLAYLIST_WINDOW_SECONDS`、`IDLE_SECONDS`、`MAX_STREAMS`、`MAX_ACTIVE_PRODUCERS`、`SWITCH_COOLDOWN_SECONDS`、`MAX_AUTO_SWITCHES`、`STALL_TIMEOUT_SECONDS`、`WARMUP_SECONDS`、`TRANSCODE_MODE`、`FFMPEG_PATH` 等；`IPTV_RS_*` 优先于短名。
+
+完整 CLI 帮助：`cargo run -- serve --help`。
+
+## 已知限制（M2 范围）
+
+- **未做 M3+**：不做订阅抓取、测速排序、黑名单/白名单/历史/冻结数据库、`result.txt` 生成、EPG、logo、Web UI、更新调度。
+- `result.txt/hls.txt` 的直接装载假设同频道名在 hls.txt 中可唯一匹配；同名跨分类在 M3 完整 catalog 中处理。
+- `auto` 转码模式在 M2 选择 normalize；没有基于源 codec/分辨率/UA 的自动 profile 判定。
+- 只做 cold switch，没有 warm standby 并发双拉；切源时旧 hold-back 缓冲可继续对外提供，但新源首片到达前没有并发备用。
+- 没有 `hls/ipv4*`、`ipv6*`、EPG/logo 路由和旧日志接口；M2 只覆盖中转与兼容结果文件。
+- 直播切源间隔由 ffmpeg/HLS 刷新和 hold-back 决定；不是 LL-HLS。
+- 尚未做 M3/M5 的真实 NAS 源长时运行、20 路 QSV 压测和 7 天稳定性验证；本地端到端测试使用小分辨率假源。
+- `check-config --probe` 会真实访问候选 URL；默认 `check-config` 不访问网络。
+- `source_url` 中 `$` 后的扩展信息按上游语义截断，不进入 ID 和 ffmpeg 输入。
