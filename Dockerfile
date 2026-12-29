@@ -4,6 +4,11 @@ FROM rust:1-alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
+# Build dependencies in a cache-friendly layer before copying the real source.
+RUN mkdir -p src \
+    && printf 'pub fn placeholder() {}\n' > src/lib.rs \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && cargo build --release --locked
 COPY src ./src
 RUN cargo build --release --locked
 
