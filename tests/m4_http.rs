@@ -338,3 +338,165 @@ async fn loopback_apis_expose_health_runtime_epg_update_and_switch_fields() {
     tokio::time::sleep(Duration::from_millis(1)).await;
     app.stop().await;
 }
+
+#[tokio::test]
+async fn ipv4_and_ipv6_compat_routes_serve_family_files_with_rewritten_urls() {
+    let directory = tempdir().expect("temp dir");
+    let output_dir = directory.path().join("output");
+    let runtime_dir = directory.path().join("runtime");
+    fs::create_dir_all(output_dir.join("ipv4")).expect("ipv4 dir");
+    fs::create_dir_all(output_dir.join("ipv6")).expect("ipv6 dir");
+
+    let ipv4_m3u = "#EXTM3U x-tvg-url=\"http://home.lan:28000/epg/epg.gz\"\n\
+         #EXTINF:-1 tvg-id=\"CCTV-1\" group-title=\"央视\",CCTV-1\n\
+         http://home.lan:28000/hls/aaaaaaaaaaaaaaaaaaaaaaaa.m3u8\n";
+    let ipv4_txt =
+        "📺央视频道,#genre#\nCCTV-1,http://home.lan:28000/hls/aaaaaaaaaaaaaaaaaaaaaaaa.m3u8\n";
+    let ipv6_txt =
+        "📺央视频道,#genre#\nCCTV-1,http://home.lan:28000/hls/bbbbbbbbbbbbbbbbbbbbbbbb.m3u8\n";
+    fs::write(output_dir.join("ipv4/result.m3u"), ipv4_m3u).expect("ipv4 result m3u");
+    fs::write(output_dir.join("ipv4/result.txt"), ipv4_txt).expect("ipv4 result txt");
+    fs::write(output_dir.join("ipv4/hls.m3u"), ipv4_m3u).expect("ipv4 hls m3u");
+    fs::write(output_dir.join("ipv4/hls.txt"), ipv4_txt).expect("ipv4 hls txt");
+    // IPv6 only has txt files: `/ipv6` and `/hls/ipv6` must fall back to txt.
+    fs::write(output_dir.join("ipv6/result.txt"), ipv6_txt).expect("ipv6 result txt");
+    fs::write(output_dir.join("ipv6/hls.txt"), ipv6_txt).expect("ipv6 hls txt");
+
+    let app = TestApp::start(base_settings(&output_dir, &runtime_dir)).await;
+    let client = reqwest::Client::new();
+
+    let cases = [
+        (
+            "/ipv4",
+            "application/vnd.apple.mpegurl; charset=utf-8",
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "/ipv4/m3u",
+            "application/vnd.apple.mpegurl; charset=utf-8",
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "/ipv4/txt",
+            "text/plain; charset=utf-8",
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "/hls/ipv4",
+            "application/vnd.apple.mpegurl; charset=utf-8",
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "/hls/ipv4/m3u",
+            "application/vnd.apple.mpegurl; charset=utf-8",
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "/hls/ipv4/txt",
+            "text/plain; charset=utf-8",
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "/ipv6",
+            "text/plain; charset=utf-8",
+            "bbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+        (
+            "/ipv6/txt",
+            "text/plain; charset=utf-8",
+            "bbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+        (
+            "/hls/ipv6",
+            "text/plain; charset=utf-8",
+            "bbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+        (
+            "/hls/ipv6/txt",
+            "text/plain; charset=utf-8",
+            "bbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+    ];
+    for (path, expected_type, marker) in cases {
+        let response = client
+            .get(format!("{}{path}", app.base_url))
+            .send()
+            .await
+            .expect("family compat request");
+        assert_eq!(
+            response.status().as_u16(),
+            StatusCode::OK.as_u16(),
+            "{path} must be 200"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some(expected_type),
+            "{path} content-type"
+        );
+        let body = response.text().await.expect("family compat body");
+        assert!(body.contains(marker), "{path} body must contain {marker}");
+        assert!(
+            body.contains("http://home.lan:28001"),
+            "{path} must rewrite PUBLIC_URL"
+        );
+        assert!(
+            !body.contains("http://home.lan:28000"),
+            "{path} must not keep legacy origin"
+        );
+    }
+
+    // Missing per-family m3u files still return 404 instead of falling back.
+    for path in ["/ipv6/m3u", "/hls/ipv6/m3u"] {
+        let response = client
+            .get(format!("{}{path}", app.base_url))
+            .send()
+            .await
+            .expect("missing family m3u request");
+        assert_eq!(
+            response.status().as_u16(),
+            StatusCode::NOT_FOUND.as_u16(),
+            "{path} must be 404"
+        );
+    }
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn ipv4_and_ipv6_compat_routes_return_404_without_family_files() {
+    let directory = tempdir().expect("temp dir");
+    let output_dir = directory.path().join("output");
+    let runtime_dir = directory.path().join("runtime");
+    fs::create_dir_all(&output_dir).expect("output dir");
+    let app = TestApp::start(base_settings(&output_dir, &runtime_dir)).await;
+    let client = reqwest::Client::new();
+
+    for path in [
+        "/ipv4",
+        "/ipv4/m3u",
+        "/ipv4/txt",
+        "/ipv6",
+        "/ipv6/m3u",
+        "/ipv6/txt",
+        "/hls/ipv4",
+        "/hls/ipv4/m3u",
+        "/hls/ipv4/txt",
+        "/hls/ipv6",
+        "/hls/ipv6/m3u",
+        "/hls/ipv6/txt",
+    ] {
+        let response = client
+            .get(format!("{}{path}", app.base_url))
+            .send()
+            .await
+            .expect("missing family request");
+        assert_eq!(
+            response.status().as_u16(),
+            StatusCode::NOT_FOUND.as_u16(),
+            "{path} must be 404 when family files are absent"
+        );
+    }
+    app.stop().await;
+}

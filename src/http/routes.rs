@@ -76,6 +76,126 @@ pub async fn serve_content(State(state): State<AppState>) -> Response {
     }
 }
 
+/// Serves `<family>/result.m3u` when present, otherwise `<family>/result.txt`.
+async fn serve_family_result_root(state: &AppState, family: &str) -> Response {
+    let output_dir = &state.registry.settings().output_dir;
+    let m3u = format!("{family}/result.m3u");
+    if output_dir.join(&m3u).is_file() {
+        serve_compat_file(
+            state,
+            &m3u,
+            "application/vnd.apple.mpegurl; charset=utf-8",
+            Some("result.m3u"),
+        )
+        .await
+    } else {
+        let txt = format!("{family}/result.txt");
+        serve_compat_file(state, &txt, "text/plain; charset=utf-8", None).await
+    }
+}
+
+/// Serves `<family>/hls.m3u` when present, otherwise `<family>/hls.txt`.
+async fn serve_family_hls_root(state: &AppState, family: &str) -> Response {
+    let output_dir = &state.registry.settings().output_dir;
+    let m3u = format!("{family}/hls.m3u");
+    if output_dir.join(&m3u).is_file() {
+        serve_compat_file(
+            state,
+            &m3u,
+            "application/vnd.apple.mpegurl; charset=utf-8",
+            Some("hls.m3u"),
+        )
+        .await
+    } else {
+        let txt = format!("{family}/hls.txt");
+        serve_compat_file(state, &txt, "text/plain; charset=utf-8", None).await
+    }
+}
+
+/// Handles `GET /ipv4` (legacy per-family result endpoint).
+pub async fn serve_ipv4_root(State(state): State<AppState>) -> Response {
+    serve_family_result_root(&state, "ipv4").await
+}
+
+/// Handles `GET /ipv6`.
+pub async fn serve_ipv6_root(State(state): State<AppState>) -> Response {
+    serve_family_result_root(&state, "ipv6").await
+}
+
+/// Handles `GET /ipv4/m3u`.
+pub async fn serve_ipv4_m3u(State(state): State<AppState>) -> Response {
+    serve_compat_file(
+        &state,
+        "ipv4/result.m3u",
+        "application/vnd.apple.mpegurl; charset=utf-8",
+        Some("result.m3u"),
+    )
+    .await
+}
+
+/// Handles `GET /ipv6/m3u`.
+pub async fn serve_ipv6_m3u(State(state): State<AppState>) -> Response {
+    serve_compat_file(
+        &state,
+        "ipv6/result.m3u",
+        "application/vnd.apple.mpegurl; charset=utf-8",
+        Some("result.m3u"),
+    )
+    .await
+}
+
+/// Handles `GET /ipv4/txt`.
+pub async fn serve_ipv4_txt(State(state): State<AppState>) -> Response {
+    serve_compat_file(&state, "ipv4/result.txt", "text/plain; charset=utf-8", None).await
+}
+
+/// Handles `GET /ipv6/txt`.
+pub async fn serve_ipv6_txt(State(state): State<AppState>) -> Response {
+    serve_compat_file(&state, "ipv6/result.txt", "text/plain; charset=utf-8", None).await
+}
+
+/// Handles `GET /hls/ipv4` (legacy per-family HLS result endpoint).
+pub async fn serve_hls_ipv4_root(State(state): State<AppState>) -> Response {
+    serve_family_hls_root(&state, "ipv4").await
+}
+
+/// Handles `GET /hls/ipv6`.
+pub async fn serve_hls_ipv6_root(State(state): State<AppState>) -> Response {
+    serve_family_hls_root(&state, "ipv6").await
+}
+
+/// Handles `GET /hls/ipv4/m3u`.
+pub async fn serve_hls_ipv4_m3u(State(state): State<AppState>) -> Response {
+    serve_compat_file(
+        &state,
+        "ipv4/hls.m3u",
+        "application/vnd.apple.mpegurl; charset=utf-8",
+        Some("hls.m3u"),
+    )
+    .await
+}
+
+/// Handles `GET /hls/ipv6/m3u`.
+pub async fn serve_hls_ipv6_m3u(State(state): State<AppState>) -> Response {
+    serve_compat_file(
+        &state,
+        "ipv6/hls.m3u",
+        "application/vnd.apple.mpegurl; charset=utf-8",
+        Some("hls.m3u"),
+    )
+    .await
+}
+
+/// Handles `GET /hls/ipv4/txt`.
+pub async fn serve_hls_ipv4_txt(State(state): State<AppState>) -> Response {
+    serve_compat_file(&state, "ipv4/hls.txt", "text/plain; charset=utf-8", None).await
+}
+
+/// Handles `GET /hls/ipv6/txt`.
+pub async fn serve_hls_ipv6_txt(State(state): State<AppState>) -> Response {
+    serve_compat_file(&state, "ipv6/hls.txt", "text/plain; charset=utf-8", None).await
+}
+
 /// Handles `GET /hls`, preferring `hls.m3u` and falling back to `hls.txt`.
 pub async fn serve_hls_root(State(state): State<AppState>) -> Response {
     if state

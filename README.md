@@ -71,7 +71,7 @@ cargo run --release -- update \
 ```
 
 - `--mode` 覆盖 `speed_test_mode`：`full` 测全部普通候选；`quick` 每频道达到 `speed_test_target`（默认 `output_urls_limit`）后停止；`manual` 只抓取/聚合，不发测速请求。未显式给 `--mode` 时读取配置；`open_speed_test=False` 且无 `speed_test_mode` 时按 `manual`。
-- `--concurrency` 同时控制订阅抓取和测速并发；默认取 `speed_test_limit`（>0），否则 10。
+- `--concurrency` 同时控制订阅抓取和测速并发；默认取 `speed_test_limit`（>0），否则 16（`speed_test_limit=0`/auto 时等价于旧版 `performance_mode=fast` 的并发）。
 - `--channels` 是模板频道/主名/`分类/频道名` 的 glob（支持 `*`、`?`、逗号多模式）。
 - `--dry-run` 会跑完整流水线但在任何输出目录写入之前停止（不写结果、日志、run_state 或 reload marker）；仍会访问配置里的订阅源，测试时请使用本地 mock 或关闭订阅。
 

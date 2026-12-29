@@ -271,7 +271,7 @@ impl Default for UpdateConfig {
             open_m3u_result: true,
             output_urls_limit: 5,
             mode: SpeedTestMode::Full,
-            concurrency: 10,
+            concurrency: 16,
             channel_glob: None,
             dry_run: false,
             speed_test_target: 0,
@@ -415,7 +415,7 @@ impl UpdateConfig {
         let speed_limit = value(values, "speed_test_limit")
             .and_then(|value| value.trim().parse::<usize>().ok())
             .unwrap_or(0);
-        config.concurrency = if speed_limit > 0 { speed_limit } else { 10 };
+        config.concurrency = if speed_limit > 0 { speed_limit } else { 16 };
 
         config.speed_test_target = value(values, "quick_test_target")
             .and_then(|value| value.trim().parse::<usize>().ok())
@@ -992,5 +992,36 @@ mod tests {
         assert_eq!(config.sort_by, vec![SortKey::Speed, SortKey::Delay]);
         assert_eq!(config.quick_target(), 5);
         assert_eq!(config.required_speed(None), 0.7);
+        assert_eq!(config.concurrency, 16);
+    }
+
+    #[test]
+    fn speed_test_limit_zero_defaults_to_sixteen_and_explicit_limit_wins() {
+        let directory = tempdir().expect("temp dir must be created");
+        fs::write(
+            directory.path().join("config.ini"),
+            "[Settings]\nspeed_test_limit = 0\n",
+        )
+        .expect("config fixture");
+        let config = UpdateConfig::load(
+            directory.path(),
+            &directory.path().join("out"),
+            UpdateCliOverrides::default(),
+        )
+        .expect("auto concurrency config");
+        assert_eq!(config.concurrency, 16);
+
+        fs::write(
+            directory.path().join("config.ini"),
+            "[Settings]\nspeed_test_limit = 24\n",
+        )
+        .expect("explicit limit fixture");
+        let config = UpdateConfig::load(
+            directory.path(),
+            &directory.path().join("out"),
+            UpdateCliOverrides::default(),
+        )
+        .expect("explicit concurrency config");
+        assert_eq!(config.concurrency, 24);
     }
 }
