@@ -1,7 +1,7 @@
-# 28000 生产切换样例（仅文件，不上线；必须 owner 批准后手工执行）。
-# 用途：用 iptv-rs 替换旧 iptv-api 容器，保持 28000 入口、同一份只读 config，
-#       独立 output/runtime；旧 iptv-api 容器停止但保留，用于 5 分钟内回滚。
-# 执行前请先阅读 deploy/README.md 的“28000 生产切换/回滚”章节。
+# 28000 生产切换（2026-12-30 切换）：iptv-rs 替代旧 iptv-api 容器。
+# - 输出目录沿用旧路径 /vol2/1000/docker/jellyfin/iptv-api/output（Jellyfin Live TV 的 EPG 路径指向这里）
+# - 旧 iptv-api 容器停止但保留（restart=no）+ 切换前 output 备份在 /vol2/1000/docker/iptv-rs/output-backup-20261230-0732
+# - 切换前已手工预跑一轮 update；IPTV_RS_UPDATE_STARTUP=false 避免启动立刻再跑一轮全量更新；调度器仍按 update_interval 运行
 services:
   iptv-rs:
     image: iptv-rs:m5
@@ -16,7 +16,7 @@ services:
       - "105"  # 宿主机 render 组
     volumes:
       - /vol2/1000/docker/jellyfin/iptv-api/config:/config:ro
-      - /vol2/1000/docker/iptv-rs/output-prod:/output
+      - /vol2/1000/docker/jellyfin/iptv-api/output:/output
       - /vol2/1000/docker/iptv-rs/runtime-prod:/runtime
     environment:
       TZ: Asia/Shanghai
@@ -24,10 +24,7 @@ services:
       IPTV_RS_RUNTIME_DIR: /runtime
       IPTV_RS_FFMPEG_PATH: /usr/bin/ffmpeg
       IPTV_RS_FFPROBE_PATH: /usr/bin/ffprobe
-      # 切换前如已预跑 update 到 /vol2/1000/docker/iptv-rs/output-prod，
-      # 可取消注释以避免首次启动立刻触发全量更新；不改则沿用 config 的 update_startup=True
-      # （与旧 iptv-api 重启即更新的行为一致）。
-      # IPTV_RS_UPDATE_STARTUP: "false"
+      IPTV_RS_UPDATE_STARTUP: "false"
     command:
       - serve
       - --output-dir
@@ -46,8 +43,3 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
-    networks:
-      - trim-default
-networks:
-  trim-default:
-    external: true
