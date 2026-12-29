@@ -1,0 +1,8 @@
+.git
+target
+tests
+docs
+deploy
+*.md
+*.log
+.DS_Store

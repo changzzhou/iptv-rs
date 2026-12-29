@@ -1,0 +1,39 @@
+services:
+  iptv-rs-m2:
+    image: iptv-rs:m2
+    container_name: iptv-rs-m2
+    restart: "no"
+    ports:
+      - "28001:28001"
+    devices:
+      - "/dev/dri:/dev/dri"
+    group_add:
+      - "44"
+      - "105"
+    volumes:
+      - /vol2/1000/docker/jellyfin/iptv-api/config:/config:ro
+      - /vol2/1000/docker/jellyfin/iptv-api/output:/output:ro
+      - /vol2/1000/docker/iptv-rs/runtime:/runtime
+    environment:
+      TZ: Asia/Shanghai
+      IPTV_RS_RUNTIME_DIR: /runtime
+      IPTV_RS_FFMPEG_PATH: /usr/bin/ffmpeg
+      IPTV_RS_FFPROBE_PATH: /usr/bin/ffprobe
+    command:
+      - serve
+      - --output-dir
+      - /output
+      - --config-dir
+      - /config
+      - --listen
+      - 0.0.0.0:28001
+      - --public-url
+      - http://home.lan:28001
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null http://127.0.0.1:28001/stat || exit 1
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s

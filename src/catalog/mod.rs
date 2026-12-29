@@ -212,6 +212,12 @@ fn parse_hls_txt(path: &Path) -> Result<Vec<HlsGroup>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if line
+            .rsplit_once(',')
+            .is_some_and(|(_, marker)| marker.trim() == "#genre#")
+        {
+            continue;
+        }
         let Some((name, url)) = line.split_once(',') else {
             warn!(file = %path.display(), line = line_number + 1, "ignoring malformed hls line");
             continue;
@@ -540,7 +546,7 @@ mod tests {
         fs::write(
             directory.path().join("hls.txt"),
             format!(
-                "CCTV-1,http://home.lan:28000/hls/{valid_id}.m3u8\nCCTV-1,http://home.lan:28000/hls/wrong-id.m3u8\n"
+                "📺央视频道,#genre#\nCCTV-1,http://home.lan:28000/hls/{valid_id}.m3u8\nCCTV-1,http://home.lan:28000/hls/wrong-id.m3u8\n"
             ),
         )
         .expect("hls fixture must be written");

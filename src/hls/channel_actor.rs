@@ -54,6 +54,8 @@ pub struct ChannelSnapshot {
     pub name: String,
     pub category: String,
     pub state: ChannelState,
+    pub profile: Option<String>,
+    pub encoder: Option<String>,
     pub active_source: Option<ActiveSourceSnapshot>,
     pub health_score: f64,
     pub switch_count: u64,
@@ -226,6 +228,8 @@ pub(crate) async fn spawn_channel_actor(
         name: channel.name.clone(),
         category: channel.category.clone(),
         state: ChannelState::Idle,
+        profile: None,
+        encoder: None,
         active_source: None,
         health_score: 0.0,
         switch_count: 0,
@@ -977,6 +981,24 @@ impl ChannelActor {
                 })
         });
         let health_score = self.health.as_ref().map_or(0.0, |health| health.score(now));
+        let (profile, encoder) = if self.state.is_capacity_user() {
+            match self.producer_config.transcode_mode {
+                crate::config::TranscodeMode::Copy => {
+                    (Some("copy".to_string()), Some("copy".to_string()))
+                }
+                crate::config::TranscodeMode::Auto | crate::config::TranscodeMode::Normalize => (
+                    Some("normalize".to_string()),
+                    Some(
+                        self.producer_config
+                            .normalize_encoder
+                            .ffmpeg_name()
+                            .to_string(),
+                    ),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         let render = self.last_render.as_ref();
         let idle_remaining = if self.state.is_capacity_user() {
             (self.settings.idle_seconds
@@ -996,6 +1018,8 @@ impl ChannelActor {
             name: self.channel.name.clone(),
             category: self.channel.category.clone(),
             state: self.state,
+            profile,
+            encoder,
             active_source,
             health_score,
             switch_count: self.switch_count,
@@ -1064,6 +1088,8 @@ mod tests {
             name: "CCTV-1".to_string(),
             category: "央视".to_string(),
             state: ChannelState::Playing,
+            profile: Some("copy".to_string()),
+            encoder: Some("copy".to_string()),
             active_source: None,
             health_score: 100.0,
             switch_count: 0,

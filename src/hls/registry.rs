@@ -24,6 +24,8 @@ struct RegistryInner {
     channel_order: Vec<ChannelKey>,
     segments: SegmentStore,
     budget: Arc<Semaphore>,
+    profile_name: &'static str,
+    encoder_name: &'static str,
 }
 
 /// Cheaply cloneable relay registry.
@@ -43,6 +45,12 @@ impl Registry {
 
         let mut producer_config = ProducerConfig::from_settings(&settings, runtime_dir.clone());
         producer_config.normalize_encoder = detect_normalize_encoder(&settings).await;
+        let (profile_name, encoder_name) = match settings.transcode_mode {
+            crate::config::TranscodeMode::Copy => ("copy", "copy"),
+            crate::config::TranscodeMode::Auto | crate::config::TranscodeMode::Normalize => {
+                ("normalize", producer_config.normalize_encoder.ffmpeg_name())
+            }
+        };
 
         let budget = Arc::new(Semaphore::new(settings.max_streams));
         let segments = SegmentStore::new();
@@ -80,6 +88,8 @@ impl Registry {
                 channel_order,
                 segments,
                 budget,
+                profile_name,
+                encoder_name,
             }),
         })
     }
@@ -136,6 +146,16 @@ impl Registry {
     /// Returns the resolved runtime directory.
     pub fn runtime_dir(&self) -> &std::path::Path {
         &self.inner.runtime_dir
+    }
+
+    /// Returns the active output profile name (`copy` or `normalize`).
+    pub fn profile_name(&self) -> &'static str {
+        self.inner.profile_name
+    }
+
+    /// Returns the active video encoder name (`copy`, `h264_qsv`, or `libx264`).
+    pub fn encoder_name(&self) -> &'static str {
+        self.inner.encoder_name
     }
 
     /// Returns the current producer-budget usage.

@@ -558,6 +558,10 @@ async fn e2e_copy_holdback_range_failover_static_and_idle() {
 
     let runtime_before = runtime_json(&client, &app.base_url).await;
     let channel_before = &runtime_before["channels"][channel_key.as_str()];
+    assert_eq!(runtime_before["profile"], "copy");
+    assert_eq!(runtime_before["encoder"], "copy");
+    assert_eq!(channel_before["profile"], "copy");
+    assert_eq!(channel_before["encoder"], "copy");
     assert_eq!(channel_before["active_source"]["index"], 0);
     assert_eq!(channel_before["switch_count"], 0);
     assert!(channel_before["health_score"].as_f64().unwrap_or(0.0) > 0.0);
@@ -874,6 +878,12 @@ async fn e2e_normalize_transcodes_mpeg2_to_h264_aac_stereo() {
     assert_eq!(audio, "aac");
     assert_eq!(channels, Some(2));
     decode_check(&segment_path).await;
+    let runtime = runtime_json(&client, &app.base_url).await;
+    assert_eq!(runtime["profile"], "normalize");
+    assert!(
+        matches!(runtime["encoder"].as_str(), Some("h264_qsv" | "libx264")),
+        "unexpected encoder: {runtime}"
+    );
 
     app.stop().await;
     fake.stop().await;
