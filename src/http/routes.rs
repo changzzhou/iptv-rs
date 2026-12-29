@@ -546,6 +546,8 @@ fn build_runtime_json(state: &AppState) -> Value {
         "version": state.version,
         "uptime_seconds": state.uptime_seconds(),
         "idle_timeout": state.registry.settings().idle_seconds,
+        "profile": state.registry.profile_name(),
+        "encoder": state.registry.encoder_name(),
         "max_streams": max_streams,
         "active_count": active_count,
         "starting_count": starting_count,

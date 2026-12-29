@@ -231,6 +231,12 @@ fn parse_hls_txt(path: &Path) -> Result<Vec<HlsGroup>> {
         if skip_category || line.starts_with('#') {
             continue;
         }
+        if line
+            .rsplit_once(',')
+            .is_some_and(|(_, marker)| marker.trim() == "#genre#")
+        {
+            continue;
+        }
         let Some((name, url)) = line.split_once(',') else {
             warn!(file = %path.display(), line = line_number + 1, "ignoring malformed hls line");
             continue;
@@ -635,13 +641,13 @@ mod tests {
         let valid_id = stable_result_id(first_url, Vec::<(String, Option<String>)>::new());
         fs::write(
             directory.path().join("result.txt"),
-            format!("央视,#genre#\nCCTV-1,{first_url}\nCCTV-1,{second_url}\n"),
+            format!("📺央视频道,#genre#\nCCTV-1,{first_url}\nCCTV-1,{second_url}\n"),
         )
         .expect("result fixture must be written");
         fs::write(
             directory.path().join("hls.txt"),
             format!(
-                "CCTV-1,http://home.lan:28000/hls/{valid_id}.m3u8\nCCTV-1,http://home.lan:28000/hls/wrong-id.m3u8\n"
+                "📺央视频道,#genre#\nCCTV-1,http://home.lan:28000/hls/{valid_id}.m3u8\nCCTV-1,http://home.lan:28000/hls/wrong-id.m3u8\n"
             ),
         )
         .expect("hls fixture must be written");
@@ -649,7 +655,7 @@ mod tests {
         let catalog = Catalog::load(directory.path(), None).expect("catalog must load");
         assert_eq!(catalog.channels().len(), 1);
         let channel = &catalog.channels()[0];
-        assert_eq!(channel.category, "央视");
+        assert_eq!(channel.category, "📺央视频道");
         assert_eq!(channel.candidates.len(), 1);
         assert_eq!(channel.candidates[0].id, valid_id);
         assert_eq!(

@@ -324,7 +324,7 @@ async fn run_producer(
     let stdout_task = child
         .stdout
         .take()
-        .map(|stdout| spawn_progress_reader(stdout, generation, cancel.clone(), event_tx.clone()));
+        .map(|stdout| spawn_progress_reader(stdout, generation, event_tx.clone()));
     let stderr_task = child.stderr.take().map(|stderr| {
         spawn_stderr_reader(
             stderr,
@@ -537,32 +537,35 @@ fn build_ffmpeg_command(
 fn spawn_progress_reader(
     stdout: tokio::process::ChildStdout,
     generation: u64,
-    cancel: CancellationToken,
     event_tx: mpsc::Sender<ProducerEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout).lines();
         let mut last_out_time = -1_i64;
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                line = reader.next_line() => {
-                    let Ok(Some(line)) = line else { break; };
-                    let Some((key, value)) = line.split_once('=') else { continue; };
-                    if key.trim() != "out_time_us" {
-                        continue;
-                    }
-                    let Ok(out_time_us) = value.trim().parse::<i64>() else { continue; };
-                    if out_time_us > last_out_time {
-                        last_out_time = out_time_us;
-                        if event_tx
-                            .send(ProducerEvent::Progress { generation, out_time_us })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
+        // Keep draining stdout until ffmpeg closes it. The process supervisor
+        // terminates ffmpeg first, so this avoids closing the progress pipe
+        // early (which makes ffmpeg log a broken-pipe warning on idle stop).
+        while let Ok(Some(line)) = reader.next_line().await {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim() != "out_time_us" {
+                continue;
+            }
+            let Ok(out_time_us) = value.trim().parse::<i64>() else {
+                continue;
+            };
+            if out_time_us > last_out_time {
+                last_out_time = out_time_us;
+                if event_tx
+                    .send(ProducerEvent::Progress {
+                        generation,
+                        out_time_us,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
         }
