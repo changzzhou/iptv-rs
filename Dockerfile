@@ -10,7 +10,11 @@ RUN mkdir -p src \
     && printf 'fn main() {}\n' > src/main.rs \
     && cargo build --release --locked
 COPY src ./src
-RUN cargo build --release --locked
+# Docker may preserve older source mtimes from the build context; touch the
+# crate roots so Cargo rebuilds the real package while reusing dependency
+# artifacts from the previous layer.
+RUN touch src/lib.rs src/main.rs \
+    && cargo build --release --locked
 
 FROM alpine:3.24
 RUN apk add --no-cache \
