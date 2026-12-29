@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use iptv_rs::app::{AppState, serve_with_shutdown, shutdown_signal};
@@ -14,6 +15,7 @@ use iptv_rs::catalog::probe::probe_catalog;
 use iptv_rs::compat::ids::stable_result_id;
 use iptv_rs::config::{CliOverrides, Settings, TranscodeMode};
 use iptv_rs::observability::logs::init_logging;
+use iptv_rs::scheduler::{SchedulerConfig, SchedulerRunOutcome, SchedulerStatus, run_scheduler};
 use iptv_rs::update::{self, SpeedTestMode, UpdateCliOverrides};
 
 #[derive(Debug, Parser)]
@@ -268,9 +270,92 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         "iptv-rs relay listening"
     );
 
-    let serve_result = serve_with_shutdown(listener, state.clone(), shutdown_signal()).await;
+    let mut scheduler_config = SchedulerConfig::from_settings(state.registry.settings());
+    if args.update_on_start {
+        scheduler_config.update_startup = false;
+    }
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let scheduler_handle = spawn_scheduler_task(
+        scheduler_config,
+        state.scheduler.clone(),
+        state.registry.clone(),
+        cancel_rx,
+    );
+
+    let shutdown_cancel = cancel_tx.clone();
+    let serve_result = serve_with_shutdown(listener, state.clone(), async move {
+        shutdown_signal().await;
+        let _ = shutdown_cancel.send(true);
+    })
+    .await;
+    let _ = cancel_tx.send(true);
     state.shutdown().await;
+    if let Some(handle) = scheduler_handle {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "scheduler task failed"),
+            Err(_) => warn!("timed out waiting for scheduler shutdown"),
+        }
+    }
     serve_result
+}
+
+fn spawn_scheduler_task(
+    config: SchedulerConfig,
+    status: SchedulerStatus,
+    registry: iptv_rs::hls::Registry,
+    cancel: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !config.open_update {
+        return None;
+    }
+    if !config.update_startup && !config.has_recurring_schedule() {
+        return None;
+    }
+    let settings = registry.settings();
+    let Some(config_dir) = settings.config_dir.clone() else {
+        let mut disabled = config;
+        disabled.open_update = false;
+        status.update_config(&disabled);
+        warn!(
+            update_startup = disabled.update_startup,
+            "update scheduler is disabled because --config-dir was not provided"
+        );
+        return None;
+    };
+    let output_dir = settings.output_dir.clone();
+    let public_url = settings.public_url.clone();
+    Some(tokio::spawn(async move {
+        run_scheduler(config, status, cancel, move |cancel| {
+            let config_dir = config_dir.clone();
+            let output_dir = output_dir.clone();
+            let public_url = public_url.clone();
+            let registry = registry.clone();
+            async move {
+                let overrides = UpdateCliOverrides {
+                    public_url,
+                    ..UpdateCliOverrides::default()
+                };
+                match update::run_update_cancellable(&config_dir, &output_dir, overrides, cancel)
+                    .await
+                {
+                    Ok(Some(report)) => {
+                        if let Err(error) = registry.reload_if_changed().await {
+                            warn!(%error, "failed to reload catalog after scheduled update");
+                        }
+                        Ok(SchedulerRunOutcome::from_report(&report))
+                    }
+                    Ok(None) => Ok(SchedulerRunOutcome {
+                        status: "cancelled".to_string(),
+                        run_id: None,
+                        error: None,
+                    }),
+                    Err(error) => Err(format!("{error:#}")),
+                }
+            }
+        })
+        .await;
+    }))
 }
 
 async fn run_update_command(args: UpdateArgs) -> Result<()> {

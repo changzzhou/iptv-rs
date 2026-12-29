@@ -15,9 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::{Local, Utc};
+use chrono::Utc;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 use tracing::warn;
@@ -60,19 +60,71 @@ pub async fn run_update(
     output_dir: &Path,
     overrides: UpdateCliOverrides,
 ) -> Result<UpdateReport> {
+    run_update_inner(config_dir, output_dir, overrides, None)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("update was cancelled"))
+}
+
+/// Runs one update cycle, cancelling cleanly when the scheduler shuts down.
+/// `Ok(None)` means the run was cancelled and `run_state.json` was marked
+/// `cancelled` (unless this was a dry run).
+pub async fn run_update_cancellable(
+    config_dir: &Path,
+    output_dir: &Path,
+    overrides: UpdateCliOverrides,
+    cancel: watch::Receiver<bool>,
+) -> Result<Option<UpdateReport>> {
+    run_update_inner(config_dir, output_dir, overrides, Some(cancel)).await
+}
+
+async fn run_update_inner(
+    config_dir: &Path,
+    output_dir: &Path,
+    overrides: UpdateCliOverrides,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Result<Option<UpdateReport>> {
     let config = UpdateConfig::load(config_dir, output_dir, overrides)?;
     let run_id = make_run_id();
     if !config.dry_run {
+        output::clear_run_logs(&config.output_dir).await?;
         output::write_run_state(&config.output_dir, "running", &run_id, None).await?;
     }
 
-    match execute_update(&config, &run_id).await {
-        Ok(report) => Ok(report),
+    let result = if let Some(mut cancel) = cancel {
+        let execute = execute_update(&config, &run_id);
+        tokio::pin!(execute);
+        tokio::select! {
+            biased;
+            _ = wait_for_cancellation(&mut cancel) => {
+                if !config.dry_run {
+                    output::write_run_state(&config.output_dir, "cancelled", &run_id, None).await?;
+                }
+                return Ok(None);
+            }
+            result = &mut execute => result,
+        }
+    } else {
+        execute_update(&config, &run_id).await
+    };
+
+    match result {
+        Ok(report) => Ok(Some(report)),
         Err(error) => {
             if !config.dry_run {
                 let _ = output::write_run_state(&config.output_dir, "failed", &run_id, None).await;
             }
             Err(error)
+        }
+    }
+}
+
+async fn wait_for_cancellation(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
         }
     }
 }
@@ -207,6 +259,11 @@ async fn execute_update(config: &UpdateConfig, run_id: &str) -> Result<UpdateRep
         }
     }
 
+    // EPG fetch/parse is deliberately non-fatal: a failing or unavailable EPG
+    // source records status but never blocks result generation.
+    let _ =
+        crate::epg::refresh_epg(config, &alias, &template_index.channels, &raw_subscriptions).await;
+
     speed::run_speed_tests(&mut template_index.channels, config).await?;
     for channel in &mut template_index.channels {
         channel.apply_filters_and_sort(config);
@@ -214,7 +271,10 @@ async fn execute_update(config: &UpdateConfig, run_id: &str) -> Result<UpdateRep
 
     let summary = output::summarize_outputs(&template_index.channels, config);
     if !config.dry_run {
-        let timestamp_display = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let timestamp_display = Utc::now()
+            .with_timezone(&config.time_zone)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
         let written = write_outputs(
             config,
             run_id,

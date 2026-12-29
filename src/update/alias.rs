@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
+use fancy_regex::Regex as FancyRegex;
 use ferrous_opencc::{OpenCC, config::BuiltinConfig};
 use regex::Regex;
 
@@ -39,14 +40,14 @@ const REGIONS: &[&str] = &[
 
 #[derive(Debug, Clone)]
 enum AliasPattern {
-    Glob(Regex),
-    Explicit(Regex),
+    Glob(FancyRegex),
+    Explicit(FancyRegex),
 }
 
 impl AliasPattern {
     fn is_match(&self, value: &str) -> bool {
         match self {
-            Self::Glob(regex) | Self::Explicit(regex) => regex.is_match(value),
+            Self::Glob(regex) | Self::Explicit(regex) => regex.is_match(value).unwrap_or(false),
         }
     }
 }
@@ -116,18 +117,18 @@ impl ChannelAlias {
                         .insert(normalized, primary.to_string());
                 }
                 let pattern = if let Some(source) = alias.strip_prefix("re:") {
-                    Some(AliasPattern::Explicit(Regex::new(source).with_context(
-                        || {
+                    Some(AliasPattern::Explicit(
+                        FancyRegex::new(source).with_context(|| {
                             format!(
                                 "invalid regular-expression alias on line {}: {source:?}",
                                 line_number + 1
                             )
-                        },
-                    )?))
+                        })?,
+                    ))
                 } else if alias.contains('*') {
                     let escaped = regex::escape(&alias).replace("\\*", ".*");
                     Some(AliasPattern::Glob(
-                        Regex::new(&format!("^{escaped}$"))
+                        FancyRegex::new(&format!("^{escaped}$"))
                             .expect("escaped alias glob must compile"),
                     ))
                 } else {
@@ -247,6 +248,12 @@ mod tests {
         assert_eq!(alias.get_primary("CCTV1高清"), "CCTV-1");
         assert_eq!(alias.get_primary("CCTV-1 综合"), "CCTV-1");
         assert_eq!(alias.get_primary("CCTV5PLUS"), "CCTV-5+");
+
+        let lookahead =
+            ChannelAlias::from_text("CCTV-1,re:(?i)^\\s*CCTV[-\\s_]*0?1(?![0-9Kk+])[\\s\\S]*$\n")
+                .expect("lookahead alias must compile");
+        assert_eq!(lookahead.get_primary("CCTV-1 高清"), "CCTV-1");
+        assert_eq!(lookahead.get_primary("CCTV-10"), "CCTV-10");
         assert_eq!(alias.get_primary("凤凰卫视中文"), "凤凰中文");
         assert_eq!(alias.get_primary("香港HOY TV"), "HOY TV");
         assert_eq!(alias.get_primary("未知频道"), "未知频道");

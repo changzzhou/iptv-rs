@@ -170,6 +170,7 @@ pub struct UpdateConfig {
     pub config_dir: PathBuf,
     pub output_dir: PathBuf,
     pub public_url: String,
+    pub time_zone: chrono_tz::Tz,
     pub source_file: PathBuf,
     pub local_file: PathBuf,
     pub subscribe_file: PathBuf,
@@ -205,9 +206,19 @@ pub struct UpdateConfig {
     pub ipv_type_prefer: Vec<IpFamily>,
     pub origin_type_prefer: Vec<SourceOrigin>,
     pub open_epg: bool,
+    pub open_subscribe_epg: bool,
+    pub epg_file: PathBuf,
     pub logo_url: String,
     pub logo_type: String,
+    pub logo_dir: PathBuf,
     pub open_subscribe_logo: bool,
+    pub logo_legacy_external: bool,
+    pub epg_max_compressed_bytes: u64,
+    pub epg_max_decompressed_bytes: u64,
+    pub epg_max_programmes: usize,
+    pub epg_max_sources: usize,
+    pub epg_retry_attempts: usize,
+    pub epg_retry_delay_ms: u64,
     pub open_rtmp: bool,
     pub open_headers: bool,
     pub user_agent: String,
@@ -243,6 +254,7 @@ impl Default for UpdateConfig {
             config_dir: PathBuf::from("config"),
             output_dir: PathBuf::from("output"),
             public_url: DEFAULT_PUBLIC_URL.to_string(),
+            time_zone: chrono_tz::Asia::Shanghai,
             source_file: PathBuf::from("config/user_demo.txt"),
             local_file: PathBuf::from("config/local.txt"),
             subscribe_file: PathBuf::from("config/user_subscribe.txt"),
@@ -284,9 +296,19 @@ impl Default for UpdateConfig {
             ipv_type_prefer: Vec::new(),
             origin_type_prefer: Vec::new(),
             open_epg: true,
+            open_subscribe_epg: false,
+            epg_file: PathBuf::from("config/epg.txt"),
             logo_url: String::new(),
             logo_type: "png".to_string(),
+            logo_dir: PathBuf::from("config/logo"),
             open_subscribe_logo: false,
+            logo_legacy_external: false,
+            epg_max_compressed_bytes: crate::epg::DEFAULT_MAX_COMPRESSED_BYTES,
+            epg_max_decompressed_bytes: crate::epg::DEFAULT_MAX_DECOMPRESSED_BYTES,
+            epg_max_programmes: crate::epg::DEFAULT_MAX_PROGRAMMES,
+            epg_max_sources: 16,
+            epg_retry_attempts: 2,
+            epg_retry_delay_ms: 500,
             open_rtmp: true,
             open_headers: true,
             user_agent: String::new(),
@@ -337,12 +359,20 @@ impl UpdateConfig {
         if let Some(value) = value(values, "public_url") {
             config.public_url = normalize_url(&value);
         }
+        if let Some(value) = value(values, "time_zone") {
+            config.time_zone = value
+                .parse::<chrono_tz::Tz>()
+                .with_context(|| format!("time_zone must be an IANA time zone, got {value:?}"))?;
+        }
         let configured_source =
             value(values, "source_file").unwrap_or_else(|| "config/demo.txt".to_string());
         config.source_file = resolve_config_path(config_dir, &configured_source, true);
         let configured_local =
             value(values, "local_file").unwrap_or_else(|| "config/local.txt".to_string());
         config.local_file = resolve_config_path(config_dir, &configured_local, true);
+        let configured_epg =
+            value(values, "epg_file").unwrap_or_else(|| "config/epg.txt".to_string());
+        config.epg_file = resolve_config_path(config_dir, &configured_epg, true);
         config.alias_file = preferred_config_file(config_dir, "alias.txt");
         config.whitelist_file = preferred_config_file(config_dir, "whitelist.txt");
         config.blacklist_file = preferred_config_file(config_dir, "blacklist.txt");
@@ -432,10 +462,48 @@ impl UpdateConfig {
             .unwrap_or_default();
 
         config.open_epg = bool_value(values, "open_epg", config.open_epg)?;
+        config.open_subscribe_epg =
+            bool_value(values, "open_subscribe_epg", config.open_subscribe_epg)?;
         config.logo_url = value(values, "logo_url").unwrap_or_default();
         config.logo_type = value(values, "logo_type").unwrap_or_else(|| "png".to_string());
+        config.logo_dir = match value(values, "logo_dir") {
+            Some(path) => resolve_config_path(config_dir, &path, false),
+            None => config_dir.join("logo"),
+        };
         config.open_subscribe_logo =
             bool_value(values, "open_subscribe_logo", config.open_subscribe_logo)?;
+        config.logo_legacy_external =
+            bool_value(values, "logo_legacy_external", config.logo_legacy_external)?;
+        config.epg_max_compressed_bytes = u64_value(
+            values,
+            "epg_max_compressed_bytes",
+            config.epg_max_compressed_bytes,
+        )?;
+        config.epg_max_decompressed_bytes = u64_value(
+            values,
+            "epg_max_decompressed_bytes",
+            config.epg_max_decompressed_bytes,
+        )?;
+        config.epg_max_programmes = u64_value(
+            values,
+            "epg_max_programmes",
+            config.epg_max_programmes as u64,
+        )?
+        .try_into()
+        .context("epg_max_programmes is too large")?;
+        config.epg_max_sources =
+            u64_value(values, "epg_max_sources", config.epg_max_sources as u64)?
+                .try_into()
+                .context("epg_max_sources is too large")?;
+        config.epg_retry_attempts = u64_value(
+            values,
+            "epg_retry_attempts",
+            config.epg_retry_attempts as u64,
+        )?
+        .try_into()
+        .context("epg_retry_attempts is too large")?;
+        config.epg_retry_delay_ms =
+            u64_value(values, "epg_retry_delay_ms", config.epg_retry_delay_ms)?;
         config.open_rtmp = bool_value(values, "open_rtmp", config.open_rtmp)?;
         config.open_headers = bool_value(values, "open_headers", config.open_headers)?;
         config.user_agent = value(values, "user_agent").unwrap_or_default();
@@ -454,6 +522,13 @@ impl UpdateConfig {
                 self.public_url = normalize_url(&value);
             }
         }
+        if let Ok(value) = std::env::var("IPTV_RS_TIME_ZONE") {
+            if !value.trim().is_empty() {
+                self.time_zone = value.trim().parse::<chrono_tz::Tz>().with_context(|| {
+                    format!("IPTV_RS_TIME_ZONE is not an IANA time zone: {value:?}")
+                })?;
+            }
+        }
         if let Ok(value) = std::env::var("IPTV_RS_UPDATE_MODE") {
             if !value.trim().is_empty() {
                 self.mode = SpeedTestMode::parse(&value)?;
@@ -470,6 +545,37 @@ impl UpdateConfig {
                 }
                 self.concurrency = concurrency;
             }
+        }
+        if let Ok(value) = std::env::var("IPTV_RS_OPEN_SUBSCRIBE_EPG") {
+            self.open_subscribe_epg = parse_env_bool("IPTV_RS_OPEN_SUBSCRIBE_EPG", &value)?;
+        }
+        if let Ok(value) = std::env::var("IPTV_RS_LOGO_DIR") {
+            if !value.trim().is_empty() {
+                self.logo_dir = PathBuf::from(value.trim());
+            }
+        }
+        if let Ok(value) = std::env::var("IPTV_RS_LOGO_LEGACY_EXTERNAL") {
+            self.logo_legacy_external = parse_env_bool("IPTV_RS_LOGO_LEGACY_EXTERNAL", &value)?;
+        }
+        if let Ok(value) = std::env::var("IPTV_RS_EPG_MAX_COMPRESSED_BYTES") {
+            self.epg_max_compressed_bytes =
+                parse_env_u64("IPTV_RS_EPG_MAX_COMPRESSED_BYTES", &value)?;
+        }
+        if let Ok(value) = std::env::var("IPTV_RS_EPG_MAX_DECOMPRESSED_BYTES") {
+            self.epg_max_decompressed_bytes =
+                parse_env_u64("IPTV_RS_EPG_MAX_DECOMPRESSED_BYTES", &value)?;
+        }
+        if let Ok(value) = std::env::var("IPTV_RS_EPG_MAX_PROGRAMMES") {
+            self.epg_max_programmes = parse_env_u64("IPTV_RS_EPG_MAX_PROGRAMMES", &value)? as usize;
+        }
+        if let Ok(value) = std::env::var("IPTV_RS_EPG_MAX_SOURCES") {
+            self.epg_max_sources = parse_env_u64("IPTV_RS_EPG_MAX_SOURCES", &value)? as usize;
+        }
+        if let Ok(value) = std::env::var("IPTV_RS_EPG_RETRY_ATTEMPTS") {
+            self.epg_retry_attempts = parse_env_u64("IPTV_RS_EPG_RETRY_ATTEMPTS", &value)? as usize;
+        }
+        if let Ok(value) = std::env::var("IPTV_RS_EPG_RETRY_DELAY_MS") {
+            self.epg_retry_delay_ms = parse_env_u64("IPTV_RS_EPG_RETRY_DELAY_MS", &value)?;
         }
         Ok(())
     }
@@ -523,6 +629,18 @@ impl UpdateConfig {
         }
         if self.public_url.is_empty() {
             bail!("public_url must not be empty");
+        }
+        if self.epg_max_compressed_bytes == 0 {
+            bail!("epg_max_compressed_bytes must be at least 1");
+        }
+        if self.epg_max_decompressed_bytes == 0 {
+            bail!("epg_max_decompressed_bytes must be at least 1");
+        }
+        if self.epg_max_programmes == 0 {
+            bail!("epg_max_programmes must be at least 1");
+        }
+        if self.epg_max_sources == 0 {
+            bail!("epg_max_sources must be at least 1");
         }
         Ok(())
     }
@@ -585,6 +703,30 @@ fn f64_value(values: &HashMap<String, String>, key: &str, default: f64) -> Resul
             .parse::<f64>()
             .with_context(|| format!("{key} must be a number, got {value:?}"))
     })
+}
+
+fn u64_value(values: &HashMap<String, String>, key: &str, default: u64) -> Result<u64> {
+    value(values, key).map_or(Ok(default), |value| {
+        value
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("{key} must be a non-negative integer, got {value:?}"))
+    })
+}
+
+fn parse_env_bool(name: &str, value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => bail!("{name} must be a boolean, got {value:?}"),
+    }
+}
+
+fn parse_env_u64(name: &str, value: &str) -> Result<u64> {
+    value
+        .trim()
+        .parse::<u64>()
+        .with_context(|| format!("{name} must be a non-negative integer, got {value:?}"))
 }
 
 fn parse_resolution_speed_map(value: &str) -> Result<BTreeMap<Resolution, f64>> {
@@ -785,6 +927,61 @@ mod tests {
         assert_eq!(config.ipv_type, IpTypeFilter::All);
         assert!(config.dry_run);
         assert_eq!(config.channel_glob.as_deref(), Some("CCTV-*"));
+    }
+
+    #[test]
+    fn loads_m4_epg_limits_logo_and_time_zone_configuration() {
+        let directory = tempdir().expect("temp dir must be created");
+        fs::write(
+            directory.path().join("config.ini"),
+            "[Settings]\n\
+             open_epg = True\nopen_subscribe_epg = True\n\
+             epg_max_compressed_bytes = 1024\n\
+             epg_max_decompressed_bytes = 2048\n\
+             epg_max_programmes = 12\nepg_max_sources = 3\n\
+             epg_retry_attempts = 1\nepg_retry_delay_ms = 0\n\
+             logo_dir = config/my-logos\nlogo_type = svg\n\
+             open_subscribe_logo = True\nlogo_legacy_external = True\n\
+             time_zone = UTC\n",
+        )
+        .expect("config fixture");
+
+        let config = UpdateConfig::load(
+            directory.path(),
+            &directory.path().join("out"),
+            UpdateCliOverrides::default(),
+        )
+        .expect("M4 update config");
+        assert!(config.open_epg);
+        assert!(config.open_subscribe_epg);
+        assert_eq!(config.epg_max_compressed_bytes, 1024);
+        assert_eq!(config.epg_max_decompressed_bytes, 2048);
+        assert_eq!(config.epg_max_programmes, 12);
+        assert_eq!(config.epg_max_sources, 3);
+        assert_eq!(config.epg_retry_attempts, 1);
+        assert_eq!(config.epg_retry_delay_ms, 0);
+        assert_eq!(config.logo_dir, directory.path().join("my-logos"));
+        assert_eq!(config.logo_type, "svg");
+        assert!(config.open_subscribe_logo);
+        assert!(config.logo_legacy_external);
+        assert_eq!(config.time_zone, chrono_tz::UTC);
+    }
+
+    #[test]
+    fn rejects_bad_epg_limit_values() {
+        let directory = tempdir().expect("temp dir must be created");
+        fs::write(
+            directory.path().join("config.ini"),
+            "[Settings]\nepg_max_programmes = not-a-number\n",
+        )
+        .expect("config fixture");
+        let error = UpdateConfig::load(
+            directory.path(),
+            &directory.path().join("out"),
+            UpdateCliOverrides::default(),
+        )
+        .expect_err("bad EPG limit");
+        assert!(format!("{error:#}").contains("epg_max_programmes"));
     }
 
     #[test]

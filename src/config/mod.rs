@@ -13,8 +13,45 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
+use chrono::NaiveTime;
+use chrono_tz::Tz;
 
 pub use new_settings::CliOverrides;
+
+/// How the M4 scheduler chooses the next update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateMode {
+    Interval,
+    Time,
+}
+
+impl UpdateMode {
+    /// Parses `interval` or `time` from the legacy configuration.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "interval" => Ok(Self::Interval),
+            "time" => Ok(Self::Time),
+            other => bail!("update_mode must be interval or time, got {other:?}"),
+        }
+    }
+}
+
+impl fmt::Display for UpdateMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Interval => "interval",
+            Self::Time => "time",
+        })
+    }
+}
+
+impl FromStr for UpdateMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
 
 /// How the ffmpeg producer treats video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -88,6 +125,15 @@ pub struct Settings {
     pub input_realtime: bool,
     pub poll_interval_ms: u64,
     pub startup_timeout_seconds: f64,
+    pub open_update: bool,
+    pub update_startup: bool,
+    pub update_mode: UpdateMode,
+    pub update_interval_hours: f64,
+    pub update_times: Vec<NaiveTime>,
+    pub time_zone: Tz,
+    pub logo_dir: Option<PathBuf>,
+    pub logo_type: String,
+    pub logo_legacy_external: bool,
 }
 
 impl Default for Settings {
@@ -121,6 +167,15 @@ impl Default for Settings {
             input_realtime: true,
             poll_interval_ms: 100,
             startup_timeout_seconds: 30.0,
+            open_update: true,
+            update_startup: true,
+            update_mode: UpdateMode::Interval,
+            update_interval_hours: 12.0,
+            update_times: Vec::new(),
+            time_zone: chrono_tz::Asia::Shanghai,
+            logo_dir: None,
+            logo_type: "png".to_string(),
+            logo_legacy_external: false,
         }
     }
 }
@@ -214,7 +269,27 @@ impl Settings {
         if self.output_dir.as_os_str().is_empty() {
             bail!("output_dir must not be empty");
         }
+        if !self.update_interval_hours.is_finite() || self.update_interval_hours < 0.0 {
+            bail!("update_interval must be a non-negative finite number of hours");
+        }
+        if let Err(error) =
+            std::time::Duration::try_from_secs_f64(self.update_interval_hours * 3600.0)
+        {
+            bail!("update_interval is out of range: {error}");
+        }
+        if self.logo_type.trim().is_empty() {
+            bail!("logo_type must not be empty");
+        }
         Ok(())
+    }
+
+    /// Returns the configured logo directory or `config/logo` beside the config dir.
+    pub fn effective_logo_dir(&self) -> PathBuf {
+        self.logo_dir.clone().unwrap_or_else(|| {
+            self.config_dir
+                .as_ref()
+                .map_or_else(|| PathBuf::from("config/logo"), |dir| dir.join("logo"))
+        })
     }
 
     /// Returns the configured runtime directory or a unique temporary path.
@@ -269,6 +344,82 @@ mod tests {
         assert_eq!(settings.max_streams, 14);
         assert!((settings.idle_seconds - 9.0).abs() < f64::EPSILON);
         assert_eq!(settings.transcode_mode, TranscodeMode::Normalize);
+    }
+
+    #[test]
+    fn parses_scheduler_and_logo_ini_with_user_override() {
+        let directory = tempdir().expect("temp dir must be created");
+        fs::write(
+            directory.path().join("config.ini"),
+            "[Settings]\nupdate_mode = interval\nupdate_interval = 12\n\
+             update_startup = True\nupdate_times = 03:00, 01:30\n\
+             time_zone = UTC\nopen_update = True\n\
+             logo_dir = config/assets/logo\nlogo_type = svg\n\
+             logo_legacy_external = False\n",
+        )
+        .expect("config fixture");
+        fs::write(
+            directory.path().join("user_config.ini"),
+            "[Settings]\nupdate_mode = time\nupdate_startup = False\n\
+             update_times = 23:45, 00:15\nlogo_legacy_external = True\n",
+        )
+        .expect("user config fixture");
+
+        let settings = Settings::load(CliOverrides {
+            config_dir: Some(directory.path().to_path_buf()),
+            output_dir: Some(directory.path().join("out")),
+            ..CliOverrides::default()
+        })
+        .expect("scheduler config must load");
+        assert_eq!(settings.update_mode, super::UpdateMode::Time);
+        assert!(!settings.update_startup);
+        assert_eq!(
+            settings
+                .update_times
+                .iter()
+                .map(|time| time.format("%H:%M").to_string())
+                .collect::<Vec<_>>(),
+            vec!["00:15", "23:45"]
+        );
+        assert_eq!(settings.time_zone, chrono_tz::UTC);
+        assert_eq!(
+            settings.logo_dir,
+            Some(directory.path().join("assets/logo"))
+        );
+        assert_eq!(settings.logo_type, "svg");
+        assert!(settings.logo_legacy_external);
+    }
+
+    #[test]
+    fn rejects_bad_scheduler_values_with_clear_errors() {
+        for (line, expected) in [
+            ("update_mode = sometimes", "update_mode"),
+            ("update_interval = abc", "update_interval"),
+            ("update_interval = -1", "update_interval"),
+            ("update_interval = 1e300", "update_interval"),
+            ("update_times = 25:00", "update_times"),
+            ("time_zone = Mars/Olympus", "time_zone"),
+            ("open_update = maybe", "open_update"),
+            ("logo_legacy_external = perhaps", "logo_legacy_external"),
+        ] {
+            let directory = tempdir().expect("temp dir must be created");
+            fs::write(
+                directory.path().join("config.ini"),
+                format!("[Settings]\n{line}\n"),
+            )
+            .expect("config fixture");
+            let error = Settings::load(CliOverrides {
+                config_dir: Some(directory.path().to_path_buf()),
+                output_dir: Some(directory.path().join("out")),
+                ..CliOverrides::default()
+            })
+            .expect_err("invalid config must be rejected");
+            let error = format!("{error:#}");
+            assert!(
+                error.contains(expected),
+                "expected {expected:?} in error for {line:?}, got {error}"
+            );
+        }
     }
 
     #[test]

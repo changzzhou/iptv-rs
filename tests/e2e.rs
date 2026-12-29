@@ -783,6 +783,17 @@ async fn e2e_copy_holdback_range_failover_static_and_idle() {
     );
     assert!(channel_after["last_switch_reason"].is_string());
     assert_eq!(channel_after["state"], "playing");
+    let recent_switches = runtime_after_switch["recent_switches"]
+        .as_array()
+        .expect("recent_switches array");
+    assert!(!recent_switches.is_empty());
+    let event = recent_switches.last().expect("switch event");
+    assert!(event["reason"].is_string());
+    assert_eq!(event["from_source"]["index"], 0);
+    assert_eq!(event["to_source"]["index"], 1);
+    assert!(event["elapsed_ms"].is_u64());
+    assert!(event["health_before"].is_number());
+    assert!(event["health_after"].is_number());
 
     // No requests for idle_seconds should stop ffmpeg and recycle its process.
     let idle_deadline = Instant::now() + Duration::from_secs(12);

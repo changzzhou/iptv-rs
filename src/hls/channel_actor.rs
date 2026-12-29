@@ -1,11 +1,12 @@
 //! Per-channel actor: one mailbox owns selection, failover, hold-back and
 //! producer lifecycle for a channel while HTTP handlers only read snapshots.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
@@ -47,6 +48,18 @@ pub struct ActiveSourceSnapshot {
     pub origin: SourceOrigin,
 }
 
+/// One recent automatic source switch, including both endpoint health scores.
+#[derive(Debug, Clone, Serialize)]
+pub struct SwitchEvent {
+    pub at: String,
+    pub reason: String,
+    pub from_source: ActiveSourceSnapshot,
+    pub to_source: ActiveSourceSnapshot,
+    pub elapsed_ms: u64,
+    pub health_before: f64,
+    pub health_after: f64,
+}
+
 /// Serializable local runtime state for one channel.
 #[derive(Debug, Clone, Serialize)]
 pub struct ChannelSnapshot {
@@ -63,6 +76,7 @@ pub struct ChannelSnapshot {
     pub last_access_unix_ms: u64,
     pub last_error: Option<String>,
     pub last_switch_reason: Option<String>,
+    pub recent_switches: Vec<SwitchEvent>,
     pub producer_pid: Option<u32>,
     pub playlist_ready: bool,
     pub media_sequence: Option<u64>,
@@ -235,6 +249,7 @@ pub(crate) async fn spawn_channel_actor(
         last_access_unix_ms: unix_millis(),
         last_error: None,
         last_switch_reason: None,
+        recent_switches: Vec::new(),
         producer_pid: None,
         playlist_ready: false,
         media_sequence: None,
@@ -295,6 +310,8 @@ struct ChannelActor {
     switch_guard: SwitchGuard,
     switch_count: u64,
     last_switch_reason: Option<String>,
+    recent_switches: VecDeque<SwitchEvent>,
+    active_source_started_at: Option<Instant>,
     last_error: Option<String>,
     producer_pid: Option<u32>,
 
@@ -361,6 +378,8 @@ impl ChannelActor {
             switch_guard,
             switch_count: 0,
             last_switch_reason: None,
+            recent_switches: VecDeque::new(),
+            active_source_started_at: None,
             last_error: None,
             producer_pid: None,
             playlist,
@@ -468,6 +487,7 @@ impl ChannelActor {
     fn reset_session_state(&mut self) {
         self.last_error = None;
         self.last_switch_reason = None;
+        self.active_source_started_at = None;
         self.producer_pid = None;
         self.active_candidate = None;
         self.previous_candidate = None;
@@ -539,6 +559,7 @@ impl ChannelActor {
         );
         self.current_producer = Some(handle);
         self.active_candidate = Some(index);
+        self.active_source_started_at = Some(now);
         self.health = Some(HealthTracker::new(
             now,
             HealthConfig {
@@ -854,12 +875,20 @@ impl ChannelActor {
                 .await;
             return;
         };
+        let from_source = self.source_snapshot(current);
+        let health_before = self.health.as_ref().map_or(0.0, |health| health.score(now));
+        let elapsed_ms = self.active_source_started_at.map_or(0, |started| {
+            now.saturating_duration_since(started)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64
+        });
         if let Some(backoff) = self.backoffs.get_mut(current) {
             backoff.record_failure(now);
         }
         self.retire_current_producer();
         self.health = None;
         self.producer_pid = None;
+        self.active_source_started_at = None;
 
         // Keep the old `previous_candidate` visible to selection so a failed
         // cold-start can roll back when no fresher candidate is available.
@@ -883,7 +912,31 @@ impl ChannelActor {
             "switching source"
         );
         self.spawn_producer_for(next, true, now).await;
+        let to_source = self.source_snapshot(next);
+        let health_after = self.health.as_ref().map_or(0.0, |health| health.score(now));
+        self.recent_switches.push_back(SwitchEvent {
+            at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            reason: reason.to_string(),
+            from_source,
+            to_source,
+            elapsed_ms,
+            health_before,
+            health_after,
+        });
+        while self.recent_switches.len() > 50 {
+            self.recent_switches.pop_front();
+        }
         self.publish_snapshot();
+    }
+
+    fn source_snapshot(&self, index: usize) -> ActiveSourceSnapshot {
+        let candidate = &self.channel.candidates[index];
+        ActiveSourceSnapshot {
+            index,
+            id: candidate.id.clone(),
+            url: candidate.url.clone(),
+            origin: candidate.origin,
+        }
     }
 
     fn retire_current_producer(&mut self) {
@@ -900,6 +953,7 @@ impl ChannelActor {
         self.health = None;
         self.producer_pid = None;
         self.active_candidate = None;
+        self.active_source_started_at = None;
         self.last_error = Some(reason.to_string());
         self.state = ChannelState::FailedIdle;
         self.playlist = PlaylistWriter::new(PlaylistConfig {
@@ -927,6 +981,7 @@ impl ChannelActor {
         self.health = None;
         self.producer_pid = None;
         self.active_candidate = None;
+        self.active_source_started_at = None;
         self.last_error = None;
         self.playlist = PlaylistWriter::new(PlaylistConfig {
             channel_key: self.channel.key.as_str().to_string(),
@@ -1005,6 +1060,7 @@ impl ChannelActor {
             last_access_unix_ms: unix_millis().saturating_sub(elapsed_ms),
             last_error: self.last_error.clone(),
             last_switch_reason: self.last_switch_reason.clone(),
+            recent_switches: self.recent_switches.iter().cloned().collect(),
             producer_pid: self.producer_pid,
             playlist_ready: render.is_some_and(|render| render.ready),
             media_sequence: render.map(|render| render.media_sequence),
@@ -1073,6 +1129,7 @@ mod tests {
             last_access_unix_ms: 0,
             last_error: None,
             last_switch_reason: None,
+            recent_switches: Vec::new(),
             producer_pid: None,
             playlist_ready: true,
             media_sequence: Some(0),

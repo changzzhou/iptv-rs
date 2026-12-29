@@ -7,8 +7,10 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use super::compat::{normalize_public_url, parse_f64, parse_usize};
-use super::{Settings, TranscodeMode};
+use super::compat::{
+    normalize_public_url, parse_f64, parse_time_zone, parse_update_times, parse_usize,
+};
+use super::{Settings, TranscodeMode, UpdateMode};
 
 #[derive(Debug, Clone, Default)]
 pub struct CliOverrides {
@@ -254,6 +256,42 @@ pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
         "IPTV_RS_STARTUP_TIMEOUT_SECONDS",
         "startup_timeout_seconds",
         &mut settings.startup_timeout_seconds,
+    )?;
+    env_bool(
+        "IPTV_RS_OPEN_UPDATE",
+        "open_update",
+        &mut settings.open_update,
+    )?;
+    env_bool(
+        "IPTV_RS_UPDATE_STARTUP",
+        "update_startup",
+        &mut settings.update_startup,
+    )?;
+    if let Some(value) = non_empty_env("IPTV_RS_UPDATE_MODE") {
+        settings.update_mode = UpdateMode::parse(&value)?;
+    }
+    env_f64(
+        "IPTV_RS_UPDATE_INTERVAL_HOURS",
+        "update_interval",
+        &mut settings.update_interval_hours,
+    )?;
+    if let Some(value) = non_empty_env("IPTV_RS_UPDATE_INTERVAL") {
+        settings.update_interval_hours = parse_f64(&value, "IPTV_RS_UPDATE_INTERVAL")?;
+    }
+    if let Some(value) = non_empty_env("IPTV_RS_UPDATE_TIMES") {
+        settings.update_times = parse_update_times(&value)?;
+    }
+    if let Some(value) = non_empty_env("IPTV_RS_TIME_ZONE") {
+        settings.time_zone = parse_time_zone(&value)?;
+    }
+    env_optional_path("IPTV_RS_LOGO_DIR", &mut settings.logo_dir)?;
+    if let Some(value) = non_empty_env("IPTV_RS_LOGO_TYPE") {
+        settings.logo_type = value.trim().trim_start_matches('.').to_string();
+    }
+    env_bool(
+        "IPTV_RS_LOGO_LEGACY_EXTERNAL",
+        "logo_legacy_external",
+        &mut settings.logo_legacy_external,
     )?;
 
     if let Some(value) =
