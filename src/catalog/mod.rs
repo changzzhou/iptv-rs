@@ -265,9 +265,9 @@ fn parse_hls_txt(path: &Path) -> Result<Vec<HlsGroup>> {
     Ok(groups)
 }
 
-fn parse_result_m3u_headers(path: &Path) -> Result<HashMap<String, BTreeMap<String, String>>> {
+fn parse_result_m3u_headers(path: &Path) -> Result<HashMap<String, Vec<BTreeMap<String, String>>>> {
     let text = read_text_file(path)?;
-    let mut headers_by_url: HashMap<String, BTreeMap<String, String>> = HashMap::new();
+    let mut headers_by_url: HashMap<String, Vec<BTreeMap<String, String>>> = HashMap::new();
     let mut pending_headers = BTreeMap::new();
     let mut expect_url = false;
 
@@ -302,8 +302,13 @@ fn parse_result_m3u_headers(path: &Path) -> Result<HashMap<String, BTreeMap<Stri
         }
         if expect_url {
             let playback_url = strip_extra_info(line).to_string();
-            headers_by_url.insert(playback_url, pending_headers.clone());
-            pending_headers.clear();
+            // A URL may appear more than once with different headers (for
+            // example a plain URL plus an `#EXTVLCOPT` variant), so keep every
+            // header variant in file order instead of overwriting the entry.
+            headers_by_url
+                .entry(playback_url)
+                .or_default()
+                .push(std::mem::take(&mut pending_headers));
             expect_url = false;
         }
     }
@@ -323,7 +328,7 @@ fn normalize_m3u_header(key: &str) -> String {
 fn zip_groups(
     result_groups: Vec<ResultGroup>,
     hls_groups: Vec<HlsGroup>,
-    result_headers: &HashMap<String, BTreeMap<String, String>>,
+    result_headers: &HashMap<String, Vec<BTreeMap<String, String>>>,
 ) -> Catalog {
     let mut hls_by_exact: HashMap<(String, String), VecDeque<String>> = HashMap::new();
     let mut hls_by_name: HashMap<String, VecDeque<String>> = HashMap::new();
@@ -358,17 +363,39 @@ fn zip_groups(
         let mut candidates = Vec::new();
         for (url, expected_id) in group.urls.into_iter().zip(ids.drain(..)) {
             let playback_url = strip_extra_info(&url).to_string();
-            let headers = result_headers
+            // The same URL can be listed with different headers, so pick the
+            // header variant whose stable_result_id matches the hls.txt id.
+            let header_variants = result_headers
                 .get(&playback_url)
                 .cloned()
                 .unwrap_or_default();
-            let computed_id = stable_result_id(
-                &playback_url,
-                headers
-                    .iter()
-                    .map(|(key, value)| (key.clone(), Some(value.clone()))),
-            );
-            if computed_id != expected_id {
+            let matched = header_variants
+                .iter()
+                .find_map(|headers| {
+                    let computed_id = stable_result_id(
+                        &playback_url,
+                        headers
+                            .iter()
+                            .map(|(key, value)| (key.clone(), Some(value.clone()))),
+                    );
+                    (computed_id == expected_id).then(|| (computed_id, headers.clone()))
+                })
+                .or_else(|| {
+                    // No result.m3u entry (or no header variant matched): fall
+                    // back to a header-less candidate so catalogs without
+                    // result.m3u keep loading as before.
+                    let computed_id =
+                        stable_result_id(&playback_url, Vec::<(String, Option<String>)>::new());
+                    (computed_id == expected_id).then(|| (computed_id, BTreeMap::new()))
+                });
+            let Some((computed_id, headers)) = matched else {
+                let headers = header_variants.into_iter().next().unwrap_or_default();
+                let computed_id = stable_result_id(
+                    &playback_url,
+                    headers
+                        .iter()
+                        .map(|(key, value)| (key.clone(), Some(value.clone()))),
+                );
                 warn!(
                     channel = %group.name,
                     expected_id = %expected_id,
@@ -377,7 +404,7 @@ fn zip_groups(
                     "skipping candidate whose stable_result_id does not match hls.txt"
                 );
                 continue;
-            }
+            };
             if seen.insert(computed_id.clone()) {
                 candidates.push(CandidateSource {
                     id: computed_id,
@@ -773,5 +800,51 @@ mod tests {
         let catalog = Catalog::load(directory.path(), Some(&path)).expect("catalog must load");
         assert_eq!(catalog.candidate_count(), 1);
         assert_eq!(catalog.channels()[0].name, "CCTV-2");
+    }
+
+    #[test]
+    fn restores_ids_for_duplicate_urls_with_different_headers() {
+        let directory = tempdir().expect("temp dir must be created");
+        let url = "http://example.com/live/dup.m3u8";
+        let plain_id = stable_result_id(url, Vec::<(String, Option<String>)>::new());
+        let header_id = stable_result_id(
+            url,
+            vec![("User-Agent".to_string(), Some("AptvPlayer-UA".to_string()))],
+        );
+        assert_ne!(plain_id, header_id);
+        fs::write(
+            directory.path().join("result.txt"),
+            format!("卫视,#genre#\n东方卫视,{url}\n东方卫视,{url}\n"),
+        )
+        .expect("result fixture must be written");
+        fs::write(
+            directory.path().join("hls.txt"),
+            format!(
+                "卫视,#genre#\n东方卫视,http://home.lan:28000/hls/{plain_id}.m3u8\n东方卫视,http://home.lan:28000/hls/{header_id}.m3u8\n"
+            ),
+        )
+        .expect("hls fixture must be written");
+        fs::write(
+            directory.path().join("result.m3u"),
+            format!(
+                "#EXTM3U\n#EXTINF:-1 group-title=\"卫视\",东方卫视\n{url}\n#EXTINF:-1 group-title=\"卫视\",东方卫视\n#EXTVLCOPT:http-user-agent=AptvPlayer-UA\n{url}\n"
+            ),
+        )
+        .expect("m3u fixture must be written");
+
+        let catalog = Catalog::load(directory.path(), None).expect("catalog must load");
+        assert_eq!(catalog.channels().len(), 1);
+        let channel = &catalog.channels()[0];
+        assert_eq!(channel.candidates.len(), 2);
+        assert_eq!(channel.candidates[0].id, plain_id);
+        assert!(channel.candidates[0].headers.is_empty());
+        assert_eq!(channel.candidates[1].id, header_id);
+        assert_eq!(
+            channel.candidates[1]
+                .headers
+                .get("User-Agent")
+                .map(String::as_str),
+            Some("AptvPlayer-UA")
+        );
     }
 }
