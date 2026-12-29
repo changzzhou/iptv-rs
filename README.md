@@ -2,10 +2,10 @@
 
 用单个 Rust 二进制替换 `iptv-api + nginx-rtmp + patch` 的中转核心。目标是让现有电视端 URL 不变，同时在服务端完成同频道多源候选、健康评分、自动切源、ffmpeg MPEG-TS 分片与 hold-back 缓冲。
 
-- 当前状态：**M3（更新流水线 + M2 中转核心）**
+- 当前状态：**M4（EPG/台标、日志端点、调度与运维 API；含 M2 中转核心与 M3 更新流水线）**
 - 架构设计：[`DESIGN.md`](DESIGN.md)
 - iptv-api 3.1.0 功能清点：[`docs/feature-matrix.md`](docs/feature-matrix.md)
-- M4（EPG/台标本地化、Web UI、更新调度）尚未实现
+- M4 已实现只读 loopback 运维 API；可选 HTML 状态页未实现（见文末）
 
 ## 环境
 
@@ -33,6 +33,9 @@ cargo build --release
 - 输出 golden：`result.txt` / `result.m3u` / `hls.txt` / `hls.m3u`、`tvg-id=别名主名`、logo、`x-tvg-url`、`/hls/<stable_id>.m3u8`
 - 本地端到端更新：axum 假订阅源 + 假 master/media HLS + 假 TS 分片，覆盖 full/quick/manual、inline header 传播、stable id 重载、unmatch 与日志；另验证 `/hls` 请求发现更新 marker 后自动重载 catalog
 - M2 中转端到端：ffmpeg lavfi 生成源分片 + axum 假 HLS 源，覆盖起播、hold-back、Range 206、同频道多 ID、短停顿不切源、长停顿切源及 `#EXT-X-DISCONTINUITY`、切后分片独立解码、idle 杀进程/重起、copy 与 libx264 转码、3 并发流下管理接口不阻塞以及超限 409
+- M4 EPG：gzip/plain XML fixture、流式解析、别名主名匹配、时间窗与去重、64 MiB/256 MiB/500k 超限拒绝、确定性 gzip、重试与非阻塞失败、EPG `<icon>` 与本地 logo 对齐
+- M4 HTTP：`/logo` 200/404/路径穿越拒绝、`/m3u`/`/hls/m3u` 本地 logo 覆盖与 legacy 开关、`/log/*` 200/404/202/503/409、loopback 健康/运行时/EPG/更新 API
+- M4 调度：interval 从上轮结束计时、time 型按 `time_zone` 取最近每日时刻并跨天计算、startup 注入测试、短间隔 sleep、启动触发、SIGTERM 优雅停止和进行中更新取消
 
 ## 快速运行
 
@@ -46,7 +49,7 @@ cargo run --release -- serve \
 
 默认参数：`segment_seconds=3`、`holdback_seconds=6`、`startup_min_segments=4`、`playlist_window_seconds=60`、`idle_seconds=60`、`max_streams=20`。`--listen` 默认 `0.0.0.0:28001`；生产接管时由 Compose/反向代理映射到 `28000` 即可。
 
-`serve` 默认不自动跑全量更新；需要启动前跑一轮时显式加 `--update-on-start`（同时必须提供 `--config-dir`）：
+`serve` 提供 `--config-dir` 时按配置运行 M4 调度器：`open_update=False` 时不调度；`update_startup=True` 启动后立即触发一次；`update_mode=interval|time`、`update_interval`（小时，按上轮结束后计时）、`update_times`（每日 `HH:MM`）和 `time_zone` 控制后续触发。没有 `--config-dir` 时不会自动更新。原有 `--update-on-start` 仍保留为“监听前强制跑一轮 full”的显式开关：
 
 ```bash
 cargo run --release -- serve \
@@ -76,10 +79,11 @@ cargo run --release -- update \
 
 1. 读取 `config.ini` + `user_config.ini`（`[Settings]` 覆盖）、`alias.txt`、模板 `source_file`（自动优先 `user_demo.txt`）、`user_subscribe.txt`/`subscribe.txt`、白名单、黑名单和 `local.txt`。
 2. 并发抓取订阅（M3U/TXT，支持每源 UA/Referer/Origin 和 `[WHITELIST]`），按 alias 主名 + `format_name` 规范化匹配模板，未匹配写入 `log/unmatch.*`。
-3. 聚合并按 `stable_result_id(url, headers)` 去重：模板 local、`local.txt`（`$!` 标记白名单）、白名单精确/全局/关键字、订阅源；普通候选应用大小写敏感的黑名单 URL 子串过滤，白名单/HLS 特殊候选绕过并排前。
-4. 测速：HEAD + GET，超时与重定向限制；HLS master 选最高 `BANDWIDTH`，广告/无信号/短 `ENDLIST` 过滤，取 `[-3:-1]` 末尾前两个完整分片，单请求 4 MiB / 2s；缺少分辨率且速度通过最低阈值时调用 `ffprobe` 获取分辨率/fps/codec。
-5. 过滤/排序：`open_filter_speed` + `min_speed` / `resolution_speed_map`，`open_filter_resolution` + `min_resolution` / `max_resolution`，`sort_by`（speed 降、delay 升、resolution 降）；白名单/HLS 置前不测速；按 `origin_type_prefer` 与 IPv4/IPv6 桶排序，最后 `output_urls_limit` 截断。
-6. 原子写输出并更新 `data/catalog.reload`。正在运行的 `serve` 在下一次 `/hls/...` 请求发现 marker 内容变化后重新装载 `result.txt` + `hls.txt`（通过 `result.m3u` 还原 header，继续校验 `stable_result_id`）；也可由 loopback 调用 `POST /api/reload`。
+3. 若 `open_epg=True`，抓取 `epg.txt`（可选 `open_subscribe_epg` 发现 M3U 的 `x-tvg-url`/`url-tvg`），对压缩 64 MiB、解压 256 MiB、500k programme 限额；失败重试但绝不阻塞主更新。XML 用 `quick-xml` 流式解析，按 alias 主名对齐 M3U `tvg-id`，保留 `[now-1d, now+14d]`，按来源优先级（白名单 > 配置 > 发现）以频道/start/stop 去重，写 `output/epg/epg.xml`、`epg.gz`（mtime=0）和 `epg/status.json`。
+4. 聚合并按 `stable_result_id(url, headers)` 去重：模板 local、`local.txt`（`$!` 标记白名单）、白名单精确/全局/关键字、订阅源；普通候选应用大小写敏感的黑名单 URL 子串过滤，白名单/HLS 特殊候选绕过并排前。
+5. 测速：HEAD + GET，超时与重定向限制；HLS master 选最高 `BANDWIDTH`，广告/无信号/短 `ENDLIST` 过滤，取 `[-3:-1]` 末尾前两个完整分片，单请求 4 MiB / 2s；缺少分辨率且速度通过最低阈值时调用 `ffprobe` 获取分辨率/fps/codec。
+6. 过滤/排序：`open_filter_speed` + `min_speed` / `resolution_speed_map`，`open_filter_resolution` + `min_resolution` / `max_resolution`，`sort_by`（speed 降、delay 升、resolution 降）；白名单/HLS 置前不测速；按 `origin_type_prefer` 与 IPv4/IPv6 桶排序，最后 `output_urls_limit` 截断。
+7. 原子写输出并更新 `data/catalog.reload`。正在运行的 `serve` 在下一次 `/hls/...` 请求发现 marker 内容变化后重新装载 `result.txt` + `hls.txt`（通过 `result.m3u` 还原 header，继续校验 `stable_result_id`）；也可由 loopback 调用 `POST /api/reload`。
 
 输出文件（均在 `--output-dir`）：
 
@@ -88,17 +92,18 @@ result.txt, result.m3u             # result.m3u 受 open_m3u_result 控制
 hls.txt, hls.m3u                    # open_rtmp=True 时生成
 ipv4/{result,hls}.{txt,m3u}        # 有 IPv4 结果时
 ipv6/{result,hls}.{txt,m3u}        # 有 IPv6 结果时
-log/result.jsonl
+log/result.log, log/result.jsonl
 log/speed_test.jsonl, log/speed_test.log
 log/statistic.jsonl, log/statistic.log
 log/unmatch.jsonl, log/unmatch.log
 log/runtime.jsonl, log/log.log
 log/subscribe/<sanitized-source-url>.txt
+epg/epg.xml, epg/epg.gz, epg/status.json  # open_epg=True 时
 data/run_state.json
 data/catalog.reload
 ```
 
-`hls.txt` / `hls.m3u` 使用 `stable_result_id(url, headers)` 生成 `<public_url>/hls/<id>.m3u8`。`public_url` 优先级：环境变量 `PUBLIC_URL` > `config.ini`/`user_config.ini` 的 `public_url` > 默认 `http://home.lan:28000`。`result.m3u`/`hls.m3u` 的 `tvg-id` 使用 alias 主名，`tvg-name` 使用 `format_name` 规范化名，`tvg-logo` 默认来自 `logo_url/<主名>.<logo_type>`（`open_subscribe_logo=True` 时优先订阅 logo），`x-tvg-url` 在 `open_epg=True` 时写入。
+`hls.txt` / `hls.m3u` 使用 `stable_result_id(url, headers)` 生成 `<public_url>/hls/<id>.m3u8`。`public_url` 优先级：环境变量 `PUBLIC_URL` > `config.ini`/`user_config.ini` 的 `public_url` > 默认 `http://home.lan:28000`。`result.m3u`/`hls.m3u` 的 `tvg-id` 使用 alias 主名，`tvg-name` 使用 `format_name` 规范化名，`tvg-logo` 默认先查 `logo_dir/<主名>.<logo_type>`（再查 png/jpg/svg 等扩展），命中时写 `<public_url>/logo/<文件名>`；未命中回退 `logo_url/<主名>.<logo_type>`（`open_subscribe_logo=True` 时可回退订阅 logo）。设置 `logo_legacy_external=True` 可跳过本地存在性检查，保留 M3 的外网/配置 logo 行为。`x-tvg-url` 在 `open_epg=True` 时写入。
 
 验证配置（不写任何生产文件）：
 
@@ -172,9 +177,15 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 | `GET /hls` | 优先 `hls.m3u`，否则 `hls.txt` |
 | `GET /hls/txt` | 读取 `output-dir/hls.txt` |
 | `GET /content` | 兼容内联结果 |
+| `GET /logo/<filename>` | 从 `logo_dir`（默认 `config/logo`）读取 `png/jpg/jpeg/svg/webp/gif`；缺失 404，清洗后非法/路径穿越/符号链接越界 400 |
+| `GET /epg/epg.xml`、`GET /epg/epg.gz` | 返回 EPG 输出（gz 不二次编码） |
+| `GET /log/result`、`/log/speed-test`、`/log/statistic`、`/log/unmatch` | 默认 `text/plain`；`?format=json` / `jsonl` / `ndjson` 返回 `application/x-ndjson`；有内容 200，否则按 `run_state` 返回 404/202/503/409 |
 | `GET /stat` | 返回空 `<rtmp/>` XML |
 | `POST /on_done` | 兼容空 200 |
-| `GET /api/runtime`、`GET /api/rtmp/runtime` | **仅 loopback**，返回 active/starting、每频道 active source、健康分、切换次数、buffer occupancy、idle 剩余、producer pid |
+| `GET /api/health` | **仅 loopback**，返回服务健康、更新/EPG/调度摘要和流容量 |
+| `GET /api/runtime`、`GET /api/rtmp/runtime` | **仅 loopback**，返回 active/starting、每频道 active source、健康分、切换次数、buffer occupancy、idle 剩余、producer pid、调度状态和最近 50 条切源事件（原因/源/耗时/切换前后健康分） |
+| `GET /api/epg/status` | **仅 loopback**，返回最近 EPG 抓取状态（从未运行返回 `never_run`） |
+| `GET /api/update/status` | **仅 loopback**，返回 `run_state.json` + 调度器最近/下次运行状态 |
 | `GET /api/runtime/identity` | 仅 loopback 的进程/版本信息 |
 | `POST /api/reload` | **仅 loopback**，立即重新装载 `result.txt`/`hls.txt` catalog |
 | 其它 | 404 JSON |
@@ -221,7 +232,7 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 4. 环境变量
 5. CLI 参数
 
-旧 INI M2 映射：`rtmp_idle_timeout`、`rtmp_max_streams`、`rtmp_transcode_mode`、`public_url`。
+旧 INI M2 映射：`rtmp_idle_timeout`、`rtmp_max_streams`、`rtmp_transcode_mode`、`public_url`。M4 调度/台标映射：`open_update`、`update_startup`、`update_mode`、`update_interval`、`update_times`、`time_zone`、`logo_dir`、`logo_type`、`logo_legacy_external`。
 
 M3 `update` 额外读取的常见 key：
 
@@ -233,11 +244,14 @@ speed_test_mode, open_speed_test, speed_test_limit, speed_test_target, quick_tes
 speed_test_timeout, open_filter_speed, open_filter_resolution, open_filter_ad, open_supply
 min_resolution, max_resolution, min_speed, resolution_speed_map, sort_by
 ipv6_support, ipv_type, ipv_type_prefer, origin_type_prefer
-open_epg, logo_url, logo_type, open_subscribe_logo, open_rtmp
-open_headers, user_agent, request_timeout
+open_epg, open_subscribe_epg, epg_file, epg_max_compressed_bytes, epg_max_decompressed_bytes
+epg_max_programmes, epg_max_sources, epg_retry_attempts, epg_retry_delay_ms
+logo_dir, logo_url, logo_type, open_subscribe_logo, logo_legacy_external
+open_rtmp, open_headers, user_agent, request_timeout
+open_update, update_startup, update_mode, update_interval, update_times, time_zone
 ```
 
-M3 额外环境变量：`PUBLIC_URL`、`IPTV_RS_UPDATE_MODE`、`IPTV_RS_UPDATE_CONCURRENCY`、`IPTV_RS_FFPROBE_PATH`。更新流水线读取 `config.ini`/`user_config.ini` 时同样要求存在 `[Settings]`（文件存在但 section 缺失会 fail-fast）。
+M3/M4 额外环境变量：`PUBLIC_URL`、`IPTV_RS_UPDATE_MODE`、`IPTV_RS_UPDATE_CONCURRENCY`、`IPTV_RS_FFPROBE_PATH`、`IPTV_RS_OPEN_UPDATE`、`IPTV_RS_UPDATE_STARTUP`、`IPTV_RS_UPDATE_INTERVAL_HOURS`、`IPTV_RS_UPDATE_TIMES`、`IPTV_RS_TIME_ZONE`、`IPTV_RS_LOGO_DIR`、`IPTV_RS_LOGO_TYPE`、`IPTV_RS_LOGO_LEGACY_EXTERNAL`、`IPTV_RS_OPEN_SUBSCRIBE_EPG`、`IPTV_RS_EPG_MAX_COMPRESSED_BYTES`、`IPTV_RS_EPG_MAX_DECOMPRESSED_BYTES`、`IPTV_RS_EPG_MAX_PROGRAMMES`、`IPTV_RS_EPG_MAX_SOURCES`、`IPTV_RS_EPG_RETRY_ATTEMPTS`、`IPTV_RS_EPG_RETRY_DELAY_MS`。更新流水线读取 `config.ini`/`user_config.ini` 时同样要求存在 `[Settings]`（文件存在但 section 缺失会 fail-fast）。
 
 `iptv-rs.toml` 示例：
 
@@ -300,17 +314,17 @@ IPTV_RS_RUNTIME_DIR
 
 完整 CLI 帮助：`cargo run -- serve --help`。
 
-## 已知差异与未做项（M3 范围）
+## 已知差异与未做项（M4 范围）
 
-- **未做 M4**：不下载/解析 EPG，不抓取或刷新本地台标，不提供 `/epg/*`、`/logo/*`、Web UI 或定时调度。`open_epg` 仅决定 M3U 是否写 `x-tvg-url`；`logo_url` 写进 M3U 但本轮不下载文件。
+- **M4 取舍**：本地台标需要人工/外部脚本放入 `logo_dir`，不会自动下载刷新；可选 HTML 状态页（`/ui`）本里程碑未做，保留 `/api/health`、`/api/runtime`、`/api/epg/status`、`/api/update/status` 只读 JSON API；EPG 输出保留 channel/display-name/icon 与 programme 的 title/desc/category，不保留未知扩展 XML 元素；现有 `open_subscribe_logo` 与 `logo_legacy_external` 共同保留旧 logo 行为。
 - **与 iptv-api 3.1.0 的非字节级差异**：结果/日志结构兼容消费端字段，但行顺序、空白、`statistic.log` 中文文案与 JSON 字段集合不保证逐字节一致；`result.m3u` 的 `tvg-name` 使用规范化名。
 - **历史与冻结**：未实现 `open_history` 的 `cache.gz`/`frozen.gz`、SQLite `channel_results.db`/`rtmp.db`；每轮只使用本轮抓取/白名单/local 候选。
 - **未匹配分类**：`open_unmatch_category` 目前不会把未匹配频道输出到 result；未匹配记录始终写 `log/unmatch.*`。
 - **测速细节**：广告过滤使用无信号/广告/default_video/cctv_off 以及短 `ENDLIST` 规则；未实现截图、按 host 测速缓存、`open_auto_disable_source`、`location`/`isp` 精确归属地/运营商探测；`speed_mib_s` 为 2s/4MiB 窗口采样估算。
 - **本地源范围**：加载模板 URL 与 `local.txt`，未扫描 `config/local/` 目录文件。
 - **ffprobe**：仅在 HLS 未给分辨率且速度达到阈值时调用；直链无分辨率时也会尝试。只记录宽高、fps、video/audio codec，不执行截图。
-- **时间**：`open_update_time` 使用进程本地时区（生产 `Asia/Shanghai`），未读取 `time_zone` 做跨时区换算。
+- **时间**：`open_update_time` 与 M4 调度均使用配置 `time_zone`（默认 `Asia/Shanghai`）；跨天 `update_times` 已按该时区计算。
 - **重载**：更新后下一条 `/hls/...` 请求会换掉旧 catalog 中的 actor；有活跃流的频道可能短暂重起（M5 生产切换前应再做无损热更新）。
-- `serve` 默认不自动调度更新；`--update-on-start` 只跑一轮。`check-config --probe` 与 `update` 会真实访问配置的 URL；本地测试只使用 axum mock。
+- `serve` 在提供 `--config-dir` 时按 `open_update/update_startup/update_mode` 自动调度；`--update-on-start` 是监听前的显式 full 强制轮次。`check-config --probe` 与 `update` 会真实访问配置的 URL；本地测试只使用 axum mock。
 - M2 中转自身限制仍保留：cold switch（无 warm standby）、默认 `auto` 选择 normalize、无 LL-HLS、尚未做 NAS 上 20 路 QSV/7 天稳定性验证。
 - `source_url` 中 `$` 后的扩展信息按上游语义截断，不进入 ID 和 ffmpeg 输入。

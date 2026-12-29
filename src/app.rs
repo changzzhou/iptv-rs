@@ -16,11 +16,13 @@ use crate::catalog::Catalog;
 use crate::config::Settings;
 use crate::hls::Registry;
 use crate::http::routes;
+use crate::scheduler::{SchedulerConfig, SchedulerStatus};
 
 /// Shared immutable HTTP application state.
 #[derive(Clone)]
 pub struct AppState {
     pub registry: Registry,
+    pub scheduler: SchedulerStatus,
     pub started_at: String,
     pub version: &'static str,
     started_instant: Instant,
@@ -29,9 +31,11 @@ pub struct AppState {
 impl AppState {
     /// Builds the channel registry and capture startup metadata.
     pub async fn new(settings: Settings, catalog: Catalog) -> Result<Self> {
+        let scheduler = SchedulerStatus::for_config(&SchedulerConfig::from_settings(&settings));
         let registry = Registry::new(settings, catalog).await?;
         Ok(Self {
             registry,
+            scheduler,
             started_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
             version: env!("CARGO_PKG_VERSION"),
             started_instant: Instant::now(),
@@ -61,9 +65,16 @@ pub fn router(state: AppState) -> Router {
         .route("/hls/txt", get(routes::serve_hls_txt))
         .route("/hls/:name", get(routes::serve_hls_file))
         .route("/hls/:channel/:file", get(routes::serve_hls_nested_file))
+        .route("/logo/*filename", get(routes::serve_logo))
+        .route("/epg/epg.xml", get(routes::serve_epg_xml))
+        .route("/epg/epg.gz", get(routes::serve_epg_gz))
+        .route("/log/:kind", get(routes::serve_log))
+        .route("/api/health", get(routes::api_health))
         .route("/api/runtime", get(routes::api_runtime))
         .route("/api/rtmp/runtime", get(routes::api_runtime))
         .route("/api/runtime/identity", get(routes::api_identity))
+        .route("/api/epg/status", get(routes::api_epg_status))
+        .route("/api/update/status", get(routes::api_update_status))
         .route("/api/reload", post(routes::api_reload))
         .route("/stat", get(routes::stat_xml))
         .route("/on_done", post(routes::on_done))

@@ -9,6 +9,7 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 
 use crate::domain::source::SourceOrigin;
+use crate::logo::detect_local_logo;
 
 use super::config::{IpFamily, UpdateConfig};
 use super::model::{
@@ -344,6 +345,13 @@ fn display_url(candidate: &UpdateCandidate, config: &UpdateConfig, hls: bool) ->
 }
 
 fn logo_url(channel: &ChannelPlan, config: &UpdateConfig) -> String {
+    if !config.logo_legacy_external {
+        if let Some(filename) =
+            detect_local_logo(&config.logo_dir, &channel.primary, &config.logo_type)
+        {
+            return crate::logo::public_logo_url(&config.public_url, &filename);
+        }
+    }
     if config.open_subscribe_logo {
         if let Some(logo) = channel.logo.as_deref().filter(|logo| !logo.is_empty()) {
             return logo.to_string();
@@ -404,6 +412,7 @@ async fn write_logs(
     let mut speed_records = Vec::new();
     let mut result_records = Vec::new();
     let mut speed_log_lines = Vec::new();
+    let mut result_log_lines = Vec::new();
     for channel in channels {
         for candidate in &channel.candidates {
             if !candidate.tested {
@@ -425,6 +434,7 @@ async fn write_logs(
                     candidate,
                     "speed_test.valid_result",
                 ));
+                result_log_lines.push(speed_log_line(channel, candidate));
             }
         }
     }
@@ -442,6 +452,11 @@ async fn write_logs(
     write_atomic(
         &log_dir.join("result.jsonl"),
         jsonl_from_values(&result_records).as_bytes(),
+    )
+    .await?;
+    write_atomic(
+        &log_dir.join("result.log"),
+        capped_lines(&result_log_lines).as_bytes(),
     )
     .await?;
 
@@ -748,6 +763,30 @@ pub async fn write_reload_marker(output_dir: &Path, run_id: &str) -> Result<()> 
         format!("{run_id}\n").as_bytes(),
     )
     .await
+}
+
+/// Clears the previous run's log artifacts so `/log/*` reflects the current
+/// `running` state until this run writes its result.
+pub async fn clear_run_logs(output_dir: &Path) -> Result<()> {
+    let log_dir = output_dir.join("log");
+    tokio::fs::create_dir_all(&log_dir)
+        .await
+        .with_context(|| format!("failed to create {}", log_dir.display()))?;
+    for filename in [
+        "result.log",
+        "result.jsonl",
+        "speed_test.log",
+        "speed_test.jsonl",
+        "statistic.log",
+        "statistic.jsonl",
+        "unmatch.log",
+        "unmatch.jsonl",
+        "runtime.jsonl",
+        "log.log",
+    ] {
+        write_atomic(&log_dir.join(filename), b"").await?;
+    }
+    Ok(())
 }
 
 /// Atomically replaces a file by writing a sibling temporary file and renaming.

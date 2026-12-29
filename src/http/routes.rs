@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, OriginalUri, Path, State};
+use axum::extract::{ConnectInfo, OriginalUri, Path, Query, State};
 use axum::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
     RANGE,
@@ -14,6 +14,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{SecondsFormat, Utc};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
@@ -24,6 +25,7 @@ use crate::hls::channel_actor::{EnsureError, PlaylistWaitError};
 use crate::hls::segment_store::{SegmentEntry, segment_name};
 use crate::http::auth::is_loopback_request;
 use crate::http::errors::{json_error, json_error_with};
+use crate::logo::{LogoLookupError, content_type as logo_content_type, resolve_logo_file};
 
 const LEGACY_PUBLIC_ORIGIN: &str = "http://home.lan:28000";
 
@@ -104,6 +106,216 @@ pub async fn serve_hls_m3u(State(state): State<AppState>) -> Response {
         Some("hls.m3u"),
     )
     .await
+}
+
+/// Handles `GET /epg/epg.xml`.
+pub async fn serve_epg_xml(State(state): State<AppState>) -> Response {
+    serve_compat_file(
+        &state,
+        "epg/epg.xml",
+        "text/xml; charset=utf-8",
+        Some("epg.xml"),
+    )
+    .await
+}
+
+/// Handles `GET /epg/epg.gz` without decoding the gzip payload.
+pub async fn serve_epg_gz(State(state): State<AppState>) -> Response {
+    let path = state
+        .registry
+        .settings()
+        .output_dir
+        .join("epg")
+        .join("epg.gz");
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        Ok(_) => {
+            return json_error(StatusCode::NOT_FOUND, "epg_empty", "EPG output is empty");
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "epg_not_found",
+                "EPG output is not available yet",
+            );
+        }
+        Err(error) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "epg_read_failed",
+                format!("cannot read EPG output: {error}"),
+            );
+        }
+    };
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=epg.gz"),
+    );
+    response
+}
+
+/// Handles `GET /logo/<filename>` using a traversal-safe local lookup.
+pub async fn serve_logo(State(state): State<AppState>, Path(requested): Path<String>) -> Response {
+    let root = state.registry.settings().effective_logo_dir();
+    let lookup_name = requested.clone();
+    let path =
+        match tokio::task::spawn_blocking(move || resolve_logo_file(&root, &lookup_name)).await {
+            Ok(result) => result,
+            Err(error) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "logo_lookup_failed",
+                    format!("logo lookup task failed: {error}"),
+                );
+            }
+        };
+    let path = match path {
+        Ok(path) => path,
+        Err(LogoLookupError::Invalid(message)) => {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_logo_filename", message);
+        }
+        Err(LogoLookupError::NotFound) => {
+            return json_error(StatusCode::NOT_FOUND, "logo_not_found", "logo not found");
+        }
+    };
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return json_error(StatusCode::NOT_FOUND, "logo_not_found", "logo not found");
+        }
+        Err(error) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "logo_read_failed",
+                format!("cannot read logo: {error}"),
+            );
+        }
+    };
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(logo_content_type(&requested)),
+    );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    if let Ok(disposition) = HeaderValue::from_str(&format!("inline; filename=\"{requested}\"")) {
+        headers.insert(CONTENT_DISPOSITION, disposition);
+    }
+    response
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct LogQuery {
+    format: Option<String>,
+}
+
+/// Handles the four compatibility log endpoints in text or JSONL form.
+pub async fn serve_log(
+    State(state): State<AppState>,
+    Path(kind): Path<String>,
+    Query(query): Query<LogQuery>,
+) -> Response {
+    let Some(base) = log_file_base(&kind) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "log_not_found",
+            "unknown log endpoint",
+        );
+    };
+    let json_format = query.format.as_deref().is_some_and(|format| {
+        matches!(
+            format.to_ascii_lowercase().as_str(),
+            "json" | "jsonl" | "ndjson"
+        )
+    });
+    let filename = if json_format {
+        format!("{base}.jsonl")
+    } else {
+        format!("{base}.log")
+    };
+    let path = state
+        .registry
+        .settings()
+        .output_dir
+        .join("log")
+        .join(&filename);
+    if let Ok(bytes) = tokio::fs::read(&path).await {
+        if !bytes.is_empty() {
+            let mut response = Response::new(Body::from(bytes));
+            *response.status_mut() = StatusCode::OK;
+            response.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static(if json_format {
+                    "application/x-ndjson"
+                } else {
+                    "text/plain; charset=utf-8"
+                }),
+            );
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            return response;
+        }
+    }
+    log_status_response(&state).await
+}
+
+fn log_file_base(kind: &str) -> Option<&'static str> {
+    match kind {
+        "result" => Some("result"),
+        "speed-test" | "speed_test" => Some("speed_test"),
+        "statistic" => Some("statistic"),
+        "unmatch" => Some("unmatch"),
+        _ => None,
+    }
+}
+
+async fn log_status_response(state: &AppState) -> Response {
+    let run_state = read_run_state_json(&state.registry.settings().output_dir).await;
+    let status = run_state
+        .as_ref()
+        .and_then(|value| value.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("never_run");
+    let (code, message) = match status {
+        "running" => (
+            StatusCode::ACCEPTED,
+            "log is not available while an update is running",
+        ),
+        "failed" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the last update failed before producing this log",
+        ),
+        "cancelled" => (
+            StatusCode::CONFLICT,
+            "the last update was cancelled before producing this log",
+        ),
+        "completed" | "completed_empty" => (
+            StatusCode::NOT_FOUND,
+            "the last update produced no content for this log",
+        ),
+        _ => (
+            StatusCode::NOT_FOUND,
+            "the update has never produced this log",
+        ),
+    };
+    (
+        code,
+        Json(json!({
+            "status": status,
+            "message": message,
+        })),
+    )
+        .into_response()
 }
 
 /// Handles `GET /hls/txt`.
@@ -453,7 +665,21 @@ async fn serve_compat_file(
         }
     };
     let content = String::from_utf8_lossy(&bytes);
-    let rewritten = rewrite_public_url(&content, state.registry.settings().public_url.as_deref());
+    let mut rewritten =
+        rewrite_public_url(&content, state.registry.settings().public_url.as_deref());
+    let settings = state.registry.settings();
+    if filename.ends_with(".m3u") && !settings.logo_legacy_external {
+        let public_url = settings
+            .public_url
+            .as_deref()
+            .unwrap_or(LEGACY_PUBLIC_ORIGIN);
+        rewritten = crate::logo::rewrite_m3u_local_logos(
+            &rewritten,
+            &settings.effective_logo_dir(),
+            public_url,
+            &settings.logo_type,
+        );
+    }
     let mut response = Response::new(Body::from(rewritten));
     *response.status_mut() = StatusCode::OK;
     let headers = response.headers_mut();
@@ -504,9 +730,18 @@ fn build_runtime_json(state: &AppState) -> Value {
     let mut channels = Map::new();
     let mut active_streams = Map::new();
     let mut starting_streams = Map::new();
+    let mut recent_switches = Vec::new();
 
     for snapshot in snapshots {
         let key = snapshot.key.clone();
+        for event in &snapshot.recent_switches {
+            if let Ok(mut value) = serde_json::to_value(event) {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("channel".to_string(), Value::String(key.clone()));
+                }
+                recent_switches.push(value);
+            }
+        }
         let mut value = serde_json::to_value(snapshot.as_ref()).unwrap_or(Value::Null);
         if let Some(object) = value.as_object_mut() {
             // Compatibility aliases for older local dashboards that used the
@@ -537,6 +772,14 @@ fn build_runtime_json(state: &AppState) -> Value {
         }
     }
 
+    recent_switches.sort_by(|left, right| {
+        right
+            .get("at")
+            .and_then(Value::as_str)
+            .cmp(&left.get("at").and_then(Value::as_str))
+    });
+    recent_switches.truncate(50);
+
     let active_count = active_streams.len();
     let starting_count = starting_streams.len();
     let max_streams = state.registry.settings().max_streams;
@@ -556,7 +799,129 @@ fn build_runtime_json(state: &AppState) -> Value {
         "starting_streams": starting_streams,
         "streams": streams,
         "channels": channels,
+        "recent_switches": recent_switches,
+        "scheduler": state.scheduler.snapshot(),
     })
+}
+
+/// Handles `GET /api/health`.
+pub async fn api_health(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_loopback_request(peer, &headers) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "loopback_only",
+            "runtime API is restricted to loopback clients",
+        );
+    }
+    let snapshots = state.registry.snapshots();
+    let active = snapshots
+        .iter()
+        .filter(|snapshot| {
+            matches!(
+                snapshot.state,
+                ChannelState::Playing | ChannelState::Switching | ChannelState::Stopping
+            )
+        })
+        .count();
+    let starting = snapshots
+        .iter()
+        .filter(|snapshot| {
+            matches!(
+                snapshot.state,
+                ChannelState::Starting | ChannelState::Buffering
+            )
+        })
+        .count();
+    let run_state = read_run_state_json(&state.registry.settings().output_dir).await;
+    let epg_status = read_epg_status_json(&state.registry.settings().output_dir).await;
+    let scheduler = state.scheduler.snapshot();
+    let degraded = scheduler.last_status.as_deref() == Some("failed")
+        || run_state
+            .as_ref()
+            .and_then(|value| value.get("status"))
+            .and_then(Value::as_str)
+            == Some("failed");
+    Json(json!({
+        "status": if degraded { "degraded" } else { "ok" },
+        "service": "iptv-rs",
+        "version": state.version,
+        "uptime_seconds": state.uptime_seconds(),
+        "active_count": active,
+        "starting_count": starting,
+        "max_streams": state.registry.settings().max_streams,
+        "available_slots": state
+            .registry
+            .settings()
+            .max_streams
+            .saturating_sub(active + starting),
+        "update": run_state.unwrap_or_else(|| json!({"status": "never_run"})),
+        "epg": epg_status.unwrap_or_else(|| json!({"status": "never_run"})),
+        "scheduler": scheduler,
+    }))
+    .into_response()
+}
+
+/// Handles `GET /api/epg/status` (loopback only).
+pub async fn api_epg_status(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_loopback_request(peer, &headers) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "loopback_only",
+            "runtime API is restricted to loopback clients",
+        );
+    }
+    let status = read_epg_status_json(&state.registry.settings().output_dir)
+        .await
+        .unwrap_or_else(|| json!({"status": "never_run"}));
+    Json(status).into_response()
+}
+
+/// Handles `GET /api/update/status` (loopback only).
+pub async fn api_update_status(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_loopback_request(peer, &headers) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "loopback_only",
+            "runtime API is restricted to loopback clients",
+        );
+    }
+    let mut run_state = read_run_state_json(&state.registry.settings().output_dir)
+        .await
+        .unwrap_or_else(|| json!({"status": "never_run"}));
+    let scheduler = state.scheduler.snapshot();
+    if let Some(object) = run_state.as_object_mut() {
+        object.insert(
+            "scheduler".to_string(),
+            serde_json::to_value(&scheduler).unwrap_or(Value::Null),
+        );
+        object.insert("running".to_string(), Value::Bool(scheduler.running));
+    }
+    Json(run_state).into_response()
+}
+
+async fn read_run_state_json(output_dir: &FsPath) -> Option<Value> {
+    read_json_file(&output_dir.join("data").join("run_state.json")).await
+}
+
+async fn read_epg_status_json(output_dir: &FsPath) -> Option<Value> {
+    read_json_file(&output_dir.join("epg").join("status.json")).await
+}
+
+async fn read_json_file(path: &FsPath) -> Option<Value> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Handles `GET /api/runtime/identity`.
