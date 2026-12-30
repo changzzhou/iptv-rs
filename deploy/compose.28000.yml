@@ -4,7 +4,7 @@
 # - 切换前已手工预跑一轮 update；IPTV_RS_UPDATE_STARTUP=false 避免启动立刻再跑一轮全量更新；调度器仍按 update_interval 运行
 services:
   iptv-rs:
-    image: iptv-rs:m5
+    image: iptv-rs:m6
     container_name: iptv-rs
     restart: always
     ports:
@@ -43,3 +43,9 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
+    networks:
+      - iptv-v6
+
+networks:
+  iptv-v6:
+    external: true
