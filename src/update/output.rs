@@ -74,6 +74,7 @@ pub async fn write_outputs(
             .iter()
             .all(|(_, candidates)| candidates.is_empty())
         {
+            clear_stale_family_files(&config.output_dir, family).await?;
             continue;
         }
         let family_dir = config.output_dir.join(family.as_str());
@@ -120,6 +121,28 @@ pub async fn write_outputs(
     .await?;
     write_reload_marker(&config.output_dir, run_id).await?;
     Ok(summary)
+}
+
+/// Removes files from a protocol subdirectory when this run has no selected
+/// sources for that protocol, so stale `ipv4/` or `ipv6/` files are not served
+/// after a successful update with an empty family.
+async fn clear_stale_family_files(output_dir: &Path, family: IpFamily) -> Result<()> {
+    let family_dir = output_dir.join(family.as_str());
+    for filename in ["result.txt", "result.m3u", "hls.txt", "hls.m3u"] {
+        let path = family_dir.join(filename);
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to remove stale {}", path.display()));
+            }
+        }
+    }
+    // Remove the now-empty directory when possible; an unrelated file in it
+    // should not fail a successful update.
+    let _ = tokio::fs::remove_dir(&family_dir).await;
+    Ok(())
 }
 
 /// Renders `result.txt` or `hls.txt`, optionally restricted to one protocol.
@@ -825,7 +848,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
-    use super::{render_m3u, render_result_txt};
+    use super::{render_m3u, render_result_txt, write_outputs};
     use crate::domain::channel::ChannelKey;
     use crate::domain::source::SourceOrigin;
     use crate::update::config::{IpFamily, UpdateConfig};
@@ -965,5 +988,35 @@ mod tests {
         assert!(txt.contains("测试台,http://example.com/a.m3u8$订阅源"));
         let m3u = render_m3u(&[channel], &config, false, None);
         assert!(m3u.contains("#EXTVLCOPT:http-user-agent=okhttp/4.12"));
+    }
+
+    #[tokio::test]
+    async fn write_outputs_removes_stale_empty_family_files() {
+        let (mut config, channel) = golden_channel();
+        let directory = tempfile::tempdir().expect("temp dir must be created");
+        config.output_dir = directory.path().join("output");
+        let stale_dir = config.output_dir.join("ipv6");
+        std::fs::create_dir_all(&stale_dir).expect("stale family dir");
+        for filename in ["result.txt", "result.m3u", "hls.txt", "hls.m3u"] {
+            std::fs::write(stale_dir.join(filename), "stale").expect("stale family file");
+        }
+
+        let summary = write_outputs(
+            &config,
+            "run-1",
+            "2026-12-30 08:00:00",
+            std::slice::from_ref(&channel),
+            &[],
+            &[],
+        )
+        .await
+        .expect("outputs must be written");
+
+        assert_eq!(summary.urls, 1);
+        assert!(config.output_dir.join("ipv4/result.txt").is_file());
+        assert!(
+            !stale_dir.exists(),
+            "stale family directory must be removed when the family has no results"
+        );
     }
 }
