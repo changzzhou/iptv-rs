@@ -4,7 +4,7 @@
 # - 切换前已手工预跑一轮 update；IPTV_RS_UPDATE_STARTUP=false 避免启动立刻再跑一轮全量更新；调度器仍按 update_interval 运行
 services:
   iptv-rs:
-    image: iptv-rs:m6
+    image: iptv-rs:m7
     container_name: iptv-rs
     restart: always
     ports:
@@ -25,6 +25,8 @@ services:
       IPTV_RS_FFMPEG_PATH: /usr/bin/ffmpeg
       IPTV_RS_FFPROBE_PATH: /usr/bin/ffprobe
       IPTV_RS_UPDATE_STARTUP: "false"
+      # m7: 按频道自动 copy/normalize；normalize 走 QSV 硬解+硬编（10bit 等自动回退）
+      IPTV_RS_TRANSCODE_MODE: auto
     command:
       - serve
       - --output-dir
