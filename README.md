@@ -2,16 +2,17 @@
 
 用单个 Rust 二进制替换 `iptv-api + nginx-rtmp + patch` 的中转核心。目标是让现有电视端 URL 不变，同时在服务端完成同频道多源候选、健康评分、自动切源、ffmpeg MPEG-TS 分片与 hold-back 缓冲。
 
-- 当前状态：**M4（EPG/台标、日志端点、调度与运维 API；含 M2 中转核心与 M3 更新流水线）**
+- 当前状态：**M6（M4 功能 + M5 部署 + QSV 硬件解码/按频道 copy-normalize 优化）**
 - 架构设计：[`DESIGN.md`](DESIGN.md)
 - iptv-api 3.1.0 功能清点：[`docs/feature-matrix.md`](docs/feature-matrix.md)
+- M6 GPU 实测记录：[`docs/m6-gpu-validation.md`](docs/m6-gpu-validation.md)
 - M4 已实现只读 loopback 运维 API；可选 HTML 状态页未实现（见文末）
 
 ## 环境
 
 - Rust（`rust-version = 1.85`；本地已用当前 stable 工具链验证）
-- `/usr/local/bin/ffmpeg` 与 `/usr/local/bin/ffprobe`（7.1.1 已验证；其他近期版本可用）
-- macOS / Linux。Linux 上会先对 `h264_qsv` 做 smoke test，失败自动回退 `libx264`
+- `/usr/local/bin/ffmpeg` 与 `/usr/local/bin/ffprobe`（本地 9.1、NAS 8.1.4 已验证；其他近期版本可用）
+- macOS / Linux。Linux 上启动时会分别 smoke test QSV 编码和 QSV 解码；失败自动回退“CPU 解码 + QSV 编码”或 `libx264`
 
 ## 构建和测试
 
@@ -198,8 +199,11 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 - 状态：`Idle → Starting → Buffering → Playing → Switching → Stopping`，失败且无可用源时为 `FailedIdle`。
 - 每 active 源一个 ffmpeg 子进程，使用独立 attempt 目录与 `segment` muxer 输出 3s（可配）MPEG-TS；通过 ffmpeg 的 live m3u8 manifest 发现**已关闭的完整分片**。
 - 分片以原子 rename 移入 `<runtime>/hls/<channel_key>/segments/`，内存只保留索引，文件由 HTTP 以流式 body 返回。
-- `copy`：`-c:v copy -bsf:v dump_extra -c:a aac -b:a 128k -ac 2`
-- `normalize`：Linux 先用 `h264_qsv -bf 0 -forced_idr 1` smoke test；失败或其它平台使用 `libx264`；统一 AAC 2ch。M2 的 `auto` 选择 normalize，以避免不同候选 codec 混用；需要显式 copy 时用 `--transcode-mode copy`。
+- `copy`：`-c:v copy -bsf:v dump_extra -c:a aac -b:a 128k -ac 2`；`--transcode-mode copy` 可显式强制。
+- `normalize`（QSV 完整硬件路径）：`-init_hw_device qsv=hw -hwaccel qsv -hwaccel_output_format qsv` 解码，`-vf vpp_qsv=framerate=25:format=nv12` 在 QSV 视频内存中做帧率/格式转换，再 `-c:v h264_qsv -g <GOP> -bf 0 -forced_idr 1 -force_key_frames expr:gte(t,n_forced*<segment>)`；不再在硬解路径保留 CPU `-r 25` 或 `hwdownload`。
+- 回退：QSV 编码 smoke 失败用 `libx264`；QSV 硬解 smoke 失败或被配置关闭时用 CPU 解码 + `h264_qsv`；单个源出现 QSV 解码错误（如 10bit）时同源重试一次 CPU 解码 + QSV 编码，之后再按候选健康切源。
+- `auto`（默认）：按频道保守选择 copy/normalize。仅当该频道**全部**候选具有已知且一致的 H.264 codec / 分辨率 / fps 元数据时走 copy，否则 normalize；缺元数据或候选不一致一律 normalize。音频在所有路径都统一为 AAC 2ch/128k。
+- `qsv_hw_decode=true`（默认）允许 Linux QSV 硬解；可用 `--no-qsv-hw-decode` 或 `IPTV_RS_QSV_HW_DECODE=false` 关闭。
 - ffmpeg stderr 不再丢到 `/dev/null`，每条写入 tracing 日志（`iptv_rs::ffmpeg`）。
 - 每个 producer 使用进程组启动；停止时先 `SIGTERM`，2s 后 `SIGKILL` 进程组，避免 shell/子进程泄漏。
 
@@ -268,6 +272,7 @@ max_auto_switches = 3
 auto_switch_window_seconds = 600.0
 segment_retention_seconds = 10.0
 transcode_mode = "auto" # auto | copy | normalize
+qsv_hw_decode = true     # Linux QSV 硬解开关；失败自动回退
 
 [health]
 first_segment_timeout_seconds = 8.0
@@ -303,6 +308,7 @@ IPTV_RS_WARMUP_SECONDS
 IPTV_RS_HEALTH_WINDOW_SECONDS
 IPTV_RS_SEGMENT_RETENTION_SECONDS
 IPTV_RS_TRANSCODE_MODE, RTMP_TRANSCODE_MODE
+IPTV_RS_QSV_HW_DECODE, QSV_HW_DECODE
 IPTV_RS_FFMPEG_PATH, IPTV_RS_FFPROBE_PATH
 IPTV_RS_INPUT_REALTIME
 IPTV_RS_POLL_INTERVAL_MS
@@ -310,7 +316,7 @@ IPTV_RS_STARTUP_TIMEOUT_SECONDS
 IPTV_RS_RUNTIME_DIR
 ```
 
-为便于测试，也接受不带前缀的短名：`SEGMENT_SECONDS`、`HOLDBACK_SECONDS`、`STARTUP_MIN_SEGMENTS`、`PLAYLIST_WINDOW_SECONDS`、`IDLE_SECONDS`、`MAX_STREAMS`、`MAX_ACTIVE_PRODUCERS`、`SWITCH_COOLDOWN_SECONDS`、`MAX_AUTO_SWITCHES`、`STALL_TIMEOUT_SECONDS`、`WARMUP_SECONDS`、`TRANSCODE_MODE`、`FFMPEG_PATH` 等；`IPTV_RS_*` 优先于短名。
+为便于测试，也接受不带前缀的短名：`SEGMENT_SECONDS`、`HOLDBACK_SECONDS`、`STARTUP_MIN_SEGMENTS`、`PLAYLIST_WINDOW_SECONDS`、`IDLE_SECONDS`、`MAX_STREAMS`、`MAX_ACTIVE_PRODUCERS`、`SWITCH_COOLDOWN_SECONDS`、`MAX_AUTO_SWITCHES`、`STALL_TIMEOUT_SECONDS`、`WARMUP_SECONDS`、`TRANSCODE_MODE`、`QSV_HW_DECODE`、`FFMPEG_PATH` 等；`IPTV_RS_*` 优先于短名。
 
 完整 CLI 帮助：`cargo run -- serve --help`。
 
@@ -322,9 +328,9 @@ IPTV_RS_RUNTIME_DIR
 - **未匹配分类**：`open_unmatch_category` 目前不会把未匹配频道输出到 result；未匹配记录始终写 `log/unmatch.*`。
 - **测速细节**：广告过滤使用无信号/广告/default_video/cctv_off 以及短 `ENDLIST` 规则；未实现截图、按 host 测速缓存、`open_auto_disable_source`、`location`/`isp` 精确归属地/运营商探测；`speed_mib_s` 为 2s/4MiB 窗口采样估算。
 - **本地源范围**：加载模板 URL 与 `local.txt`，未扫描 `config/local/` 目录文件。
-- **ffprobe**：仅在 HLS 未给分辨率且速度达到阈值时调用；直链无分辨率时也会尝试。只记录宽高、fps、video/audio codec，不执行截图。
+- **ffprobe / 候选元数据**：仅在 HLS 未给分辨率且速度达到阈值时调用；直链无分辨率时也会尝试。只记录宽高、fps、video/audio codec，不执行截图。`update` 将选中候选的元数据写入 `output/data/candidate-metadata.json`，`Catalog::load` 按 `stable_result_id` 恢复；`candidates.json` 也支持这些字段。缺 metadata 时 auto 策略选择 normalize。
 - **时间**：`open_update_time` 与 M4 调度均使用配置 `time_zone`（默认 `Asia/Shanghai`）；跨天 `update_times` 已按该时区计算。
 - **重载**：更新后下一条 `/hls/...` 请求会换掉旧 catalog 中的 actor；有活跃流的频道可能短暂重起（M5 生产切换前应再做无损热更新）。
 - `serve` 在提供 `--config-dir` 时按 `open_update/update_startup/update_mode` 自动调度；`--update-on-start` 是监听前的显式 full 强制轮次。`check-config --probe` 与 `update` 会真实访问配置的 URL；本地测试只使用 axum mock。
-- M2 中转自身限制仍保留：cold switch（无 warm standby）、默认 `auto` 选择 normalize、无 LL-HLS、尚未做 NAS 上 20 路 QSV/7 天稳定性验证。
+- M2 中转自身限制仍保留：cold switch（无 warm standby）、无 LL-HLS、尚未做 NAS 上 20 路 QSV/7 天稳定性验证；`auto` 已改为按频道保守 copy/normalize（见 §频道 actor 与 `docs/m6-gpu-validation.md`）。
 - `source_url` 中 `$` 后的扩展信息按上游语义截断，不进入 ID 和 ffmpeg 输入。

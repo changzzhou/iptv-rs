@@ -11,14 +11,17 @@ use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-use crate::config::Settings;
+use crate::config::{Settings, TranscodeMode};
 use crate::domain::channel::{ChannelDefinition, ChannelKey, ChannelState};
 use crate::domain::health::{
     HealthConfig, HealthTracker, SourceBackoff, SwitchDecision, SwitchGuard, SwitchReason,
 };
 use crate::domain::playlist::{PlaylistConfig, PlaylistRender, PlaylistWriter};
 use crate::domain::source::SourceOrigin;
-use crate::hls::producer::{ProducerConfig, ProducerEvent, ProducerHandle, spawn_producer};
+use crate::hls::producer::{
+    NormalizePipeline, ProducerConfig, ProducerEvent, ProducerHandle, ProducerProfile,
+    VideoStrategy, resolve_video_strategy, spawn_producer,
+};
 use crate::hls::segment_store::SegmentStore;
 
 /// Structured error returned by `ensure_playing`.
@@ -69,6 +72,7 @@ pub struct ChannelSnapshot {
     pub state: ChannelState,
     pub profile: Option<String>,
     pub encoder: Option<String>,
+    pub hardware_decode: Option<bool>,
     pub active_source: Option<ActiveSourceSnapshot>,
     pub health_score: f64,
     pub switch_count: u64,
@@ -244,6 +248,7 @@ pub(crate) async fn spawn_channel_actor(
         state: ChannelState::Idle,
         profile: None,
         encoder: None,
+        hardware_decode: None,
         active_source: None,
         health_score: 0.0,
         switch_count: 0,
@@ -293,6 +298,10 @@ struct ChannelActor {
     channel: ChannelDefinition,
     settings: Arc<Settings>,
     producer_config: ProducerConfig,
+    video_strategy: VideoStrategy,
+    normalize_pipeline: NormalizePipeline,
+    auto_copy_fallback_used: bool,
+    hw_decode_fallback_used: bool,
     budget: Arc<Semaphore>,
     segments: SegmentStore,
     event_tx: mpsc::Sender<ProducerEvent>,
@@ -358,10 +367,16 @@ impl ChannelActor {
             .map(|_| SourceBackoff::default())
             .collect();
         let segments_dir = segments_dir(&producer_config.runtime_dir, &channel.key);
+        let video_strategy = resolve_video_strategy(settings.transcode_mode, &channel.candidates);
+        let normalize_pipeline = producer_config.normalize_pipeline;
         Self {
             channel,
             settings,
             producer_config,
+            video_strategy,
+            normalize_pipeline,
+            auto_copy_fallback_used: false,
+            hw_decode_fallback_used: false,
             budget,
             segments,
             event_tx,
@@ -489,6 +504,11 @@ impl ChannelActor {
     }
 
     fn reset_session_state(&mut self) {
+        self.video_strategy =
+            resolve_video_strategy(self.settings.transcode_mode, &self.channel.candidates);
+        self.normalize_pipeline = self.producer_config.normalize_pipeline;
+        self.auto_copy_fallback_used = false;
+        self.hw_decode_fallback_used = false;
         self.last_error = None;
         self.last_switch_reason = None;
         self.active_source_started_at = None;
@@ -559,6 +579,10 @@ impl ChannelActor {
             index,
             &source,
             &self.producer_config,
+            ProducerProfile {
+                video_strategy: self.video_strategy,
+                normalize_pipeline: self.normalize_pipeline,
+            },
             self.event_tx.clone(),
         );
         self.current_producer = Some(handle);
@@ -584,11 +608,18 @@ impl ChannelActor {
         } else {
             self.state = ChannelState::Starting;
         }
-        let profile = match self.producer_config.transcode_mode {
-            crate::config::TranscodeMode::Copy => "copy",
-            crate::config::TranscodeMode::Auto | crate::config::TranscodeMode::Normalize => {
-                self.producer_config.normalize_encoder.ffmpeg_name()
-            }
+        let profile = self.video_strategy.as_str();
+        let encoder = match self.video_strategy {
+            VideoStrategy::Copy => "copy",
+            VideoStrategy::Normalize => self.normalize_pipeline.ffmpeg_name(),
+        };
+        let pipeline = match self.video_strategy {
+            VideoStrategy::Copy => "copy",
+            VideoStrategy::Normalize => self.normalize_pipeline.pipeline_name(),
+        };
+        let hardware_decode = match self.video_strategy {
+            VideoStrategy::Copy => None,
+            VideoStrategy::Normalize => Some(self.normalize_pipeline.hardware_decode()),
         };
         info!(
             channel = %self.channel.key,
@@ -596,6 +627,9 @@ impl ChannelActor {
             candidate = index,
             source_id = %source.id,
             profile,
+            encoder,
+            pipeline,
+            hardware_decode,
             switching,
             "starting ffmpeg producer"
         );
@@ -662,6 +696,37 @@ impl ChannelActor {
                 }
                 self.publish_snapshot();
             }
+            ProducerEvent::PipelineError {
+                generation,
+                message,
+            } => {
+                if generation != self.generation
+                    || !self.state.is_capacity_user()
+                    || self.current_producer.is_none()
+                {
+                    return;
+                }
+                if self.video_strategy == VideoStrategy::Normalize
+                    && self.normalize_pipeline == NormalizePipeline::QsvHardwareDecode
+                    && !self.hw_decode_fallback_used
+                    && let Some(fallback) = self.normalize_pipeline.fallback()
+                    && let Some(current) = self.active_candidate
+                {
+                    self.hw_decode_fallback_used = true;
+                    self.normalize_pipeline = fallback;
+                    self.retire_current_producer();
+                    self.last_error = Some(message.clone());
+                    warn!(
+                        channel = %self.channel.key,
+                        generation,
+                        candidate = current,
+                        fallback = fallback.pipeline_name(),
+                        message = %message,
+                        "QSV hardware decode reported a source error; retrying same source with CPU decode"
+                    );
+                    self.spawn_producer_for(current, false, now).await;
+                }
+            }
             ProducerEvent::Exited {
                 generation,
                 success,
@@ -676,6 +741,48 @@ impl ChannelActor {
                     .last()
                     .cloned()
                     .unwrap_or_else(|| format!("ffmpeg exited (success={success}, code={code:?})"));
+                let no_segment = self.last_segment_completed_at.is_none();
+                let current_candidate = self.active_candidate;
+                if no_segment && let Some(current) = current_candidate {
+                    if self.video_strategy == VideoStrategy::Copy
+                        && self.settings.transcode_mode == TranscodeMode::Auto
+                        && !self.auto_copy_fallback_used
+                    {
+                        self.auto_copy_fallback_used = true;
+                        self.video_strategy = VideoStrategy::Normalize;
+                        self.current_producer = None;
+                        self.last_error = Some(message.clone());
+                        warn!(
+                            channel = %self.channel.key,
+                            generation,
+                            candidate = current,
+                            message = %message,
+                            "auto copy failed before first segment; retrying same source with normalize"
+                        );
+                        self.spawn_producer_for(current, false, now).await;
+                        return;
+                    }
+                    if self.video_strategy == VideoStrategy::Normalize
+                        && self.normalize_pipeline == NormalizePipeline::QsvHardwareDecode
+                        && !self.hw_decode_fallback_used
+                        && let Some(fallback) = self.normalize_pipeline.fallback()
+                    {
+                        self.hw_decode_fallback_used = true;
+                        self.normalize_pipeline = fallback;
+                        self.current_producer = None;
+                        self.last_error = Some(message.clone());
+                        warn!(
+                            channel = %self.channel.key,
+                            generation,
+                            candidate = current,
+                            fallback = fallback.pipeline_name(),
+                            message = %message,
+                            "QSV hardware decode failed before first segment; retrying same source with CPU decode"
+                        );
+                        self.spawn_producer_for(current, false, now).await;
+                        return;
+                    }
+                }
                 warn!(
                     channel = %self.channel.key,
                     generation,
@@ -1036,23 +1143,17 @@ impl ChannelActor {
                 })
         });
         let health_score = self.health.as_ref().map_or(0.0, |health| health.score(now));
-        let (profile, encoder) = if self.state.is_capacity_user() {
-            match self.producer_config.transcode_mode {
-                crate::config::TranscodeMode::Copy => {
-                    (Some("copy".to_string()), Some("copy".to_string()))
-                }
-                crate::config::TranscodeMode::Auto | crate::config::TranscodeMode::Normalize => (
+        let (profile, encoder, hardware_decode) = if self.state.is_capacity_user() {
+            match self.video_strategy {
+                VideoStrategy::Copy => (Some("copy".to_string()), Some("copy".to_string()), None),
+                VideoStrategy::Normalize => (
                     Some("normalize".to_string()),
-                    Some(
-                        self.producer_config
-                            .normalize_encoder
-                            .ffmpeg_name()
-                            .to_string(),
-                    ),
+                    Some(self.normalize_pipeline.ffmpeg_name().to_string()),
+                    Some(self.normalize_pipeline.hardware_decode()),
                 ),
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
         let render = self.last_render.as_ref();
         let idle_remaining = if self.state.is_capacity_user() {
@@ -1075,6 +1176,7 @@ impl ChannelActor {
             state: self.state,
             profile,
             encoder,
+            hardware_decode,
             active_source,
             health_score,
             switch_count: self.switch_count,
@@ -1146,6 +1248,7 @@ mod tests {
             state: ChannelState::Playing,
             profile: Some("copy".to_string()),
             encoder: Some("copy".to_string()),
+            hardware_decode: Some(false),
             active_source: None,
             health_score: 100.0,
             switch_count: 0,

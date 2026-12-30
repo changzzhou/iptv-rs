@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 
-use crate::domain::source::SourceOrigin;
+use crate::domain::source::{SourceMetadata, SourceOrigin};
 use crate::logo::detect_local_logo;
 
 use super::config::{IpFamily, UpdateConfig};
@@ -110,6 +110,7 @@ pub async fn write_outputs(
     }
 
     let summary = summarize_outputs(channels, config);
+    write_candidate_metadata(&config.output_dir, channels).await?;
     write_logs(
         config,
         run_id,
@@ -121,6 +122,34 @@ pub async fn write_outputs(
     .await?;
     write_reload_marker(&config.output_dir, run_id).await?;
     Ok(summary)
+}
+
+async fn write_candidate_metadata(output_dir: &Path, channels: &[ChannelPlan]) -> Result<()> {
+    let mut metadata: BTreeMap<String, SourceMetadata> = BTreeMap::new();
+    for channel in channels {
+        for candidate in selected_candidates(channel) {
+            let value = SourceMetadata {
+                video_codec: candidate.video_codec.clone(),
+                audio_codec: candidate.audio_codec.clone(),
+                width: candidate
+                    .resolution
+                    .and_then(|resolution| u32::try_from(resolution.width).ok()),
+                height: candidate
+                    .resolution
+                    .and_then(|resolution| u32::try_from(resolution.height).ok()),
+                fps: candidate.fps.filter(|fps| fps.is_finite()),
+            };
+            if value != SourceMetadata::default() {
+                metadata.insert(candidate.id.clone(), value);
+            }
+        }
+    }
+    let content = serde_json::to_vec_pretty(&metadata)?;
+    write_atomic(
+        &output_dir.join("data").join("candidate-metadata.json"),
+        &content,
+    )
+    .await
 }
 
 /// Removes files from a protocol subdirectory when this run has no selected

@@ -112,6 +112,12 @@ struct ServeArgs {
     /// Video profile: auto, copy or normalize.
     #[arg(long)]
     transcode_mode: Option<TranscodeMode>,
+    /// Enable QSV hardware decode/convert when Linux smoke tests pass.
+    #[arg(long, conflicts_with = "no_qsv_hw_decode")]
+    qsv_hw_decode: bool,
+    /// Disable QSV hardware decode; keep CPU decode + QSV encode when available.
+    #[arg(long, conflicts_with = "qsv_hw_decode")]
+    no_qsv_hw_decode: bool,
     /// ffmpeg executable path.
     #[arg(long)]
     ffmpeg: Option<PathBuf>,
@@ -460,6 +466,7 @@ fn print_settings_summary(settings: &Settings, catalog: &Catalog) {
         settings.playlist_window_seconds
     );
     println!("transcode_mode: {}", settings.transcode_mode);
+    println!("qsv_hw_decode: {}", settings.qsv_hw_decode);
     println!("ffmpeg: {}", settings.ffmpeg_path.display());
 }
 
@@ -533,6 +540,13 @@ impl SettingsOverrides {
             health_window_seconds: args.health_window_seconds,
             segment_retention_seconds: args.segment_retention_seconds,
             transcode_mode: args.transcode_mode,
+            qsv_hw_decode: if args.qsv_hw_decode {
+                Some(true)
+            } else if args.no_qsv_hw_decode {
+                Some(false)
+            } else {
+                None
+            },
             ffmpeg_path: args.ffmpeg.clone(),
             ffprobe_path: args.ffprobe.clone(),
             input_realtime: if args.input_realtime {

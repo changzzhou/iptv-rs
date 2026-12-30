@@ -120,6 +120,8 @@ pub struct Settings {
     pub health_window_seconds: f64,
     pub segment_retention_seconds: f64,
     pub transcode_mode: TranscodeMode,
+    /// Enable QSV hardware decode/convert when Linux smoke tests pass.
+    pub qsv_hw_decode: bool,
     pub ffmpeg_path: PathBuf,
     pub ffprobe_path: PathBuf,
     pub input_realtime: bool,
@@ -162,6 +164,7 @@ impl Default for Settings {
             health_window_seconds: 15.0,
             segment_retention_seconds: 10.0,
             transcode_mode: TranscodeMode::Auto,
+            qsv_hw_decode: true,
             ffmpeg_path: PathBuf::from("ffmpeg"),
             ffprobe_path: PathBuf::from("ffprobe"),
             input_realtime: true,
@@ -316,7 +319,7 @@ mod tests {
         let directory = tempdir().expect("temp dir must be created");
         fs::write(
             directory.path().join("iptv-rs.toml"),
-            "[hls]\nholdback_seconds = 4.0\nsegment_seconds = 2.0\n\
+            "[hls]\nholdback_seconds = 4.0\nsegment_seconds = 2.0\nqsv_hw_decode = false\n\
              [health]\nstall_timeout_seconds = 5.0\n",
         )
         .expect("toml fixture must be written");
@@ -344,6 +347,7 @@ mod tests {
         assert_eq!(settings.max_streams, 14);
         assert!((settings.idle_seconds - 9.0).abs() < f64::EPSILON);
         assert_eq!(settings.transcode_mode, TranscodeMode::Normalize);
+        assert!(!settings.qsv_hw_decode);
     }
 
     #[test]

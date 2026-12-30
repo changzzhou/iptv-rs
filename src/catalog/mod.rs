@@ -12,7 +12,7 @@ use tracing::warn;
 
 use crate::compat::ids::stable_result_id;
 use crate::domain::channel::{ChannelDefinition, ChannelKey};
-use crate::domain::source::{CandidateSource, SourceOrigin};
+use crate::domain::source::{CandidateSource, SourceMetadata, SourceOrigin};
 
 /// Ordered, indexed channel catalog loaded once at startup.
 #[derive(Debug, Clone, Default)]
@@ -102,8 +102,15 @@ impl Catalog {
         } else {
             HashMap::new()
         };
+        let metadata =
+            load_candidate_metadata(&output_dir.join("data").join("candidate-metadata.json"));
 
-        Ok(zip_groups(result_groups, hls_groups, &result_headers))
+        Ok(zip_groups(
+            result_groups,
+            hls_groups,
+            &result_headers,
+            &metadata,
+        ))
     }
 
     /// Returns all loaded channels in output order.
@@ -329,6 +336,7 @@ fn zip_groups(
     result_groups: Vec<ResultGroup>,
     hls_groups: Vec<HlsGroup>,
     result_headers: &HashMap<String, Vec<BTreeMap<String, String>>>,
+    candidate_metadata: &HashMap<String, SourceMetadata>,
 ) -> Catalog {
     let mut hls_by_exact: HashMap<(String, String), VecDeque<String>> = HashMap::new();
     let mut hls_by_name: HashMap<String, VecDeque<String>> = HashMap::new();
@@ -407,10 +415,14 @@ fn zip_groups(
             };
             if seen.insert(computed_id.clone()) {
                 candidates.push(CandidateSource {
-                    id: computed_id,
+                    id: computed_id.clone(),
                     url: playback_url,
                     headers,
                     origin: SourceOrigin::Hls,
+                    metadata: candidate_metadata
+                        .get(&computed_id)
+                        .cloned()
+                        .unwrap_or_default(),
                 });
             }
         }
@@ -425,6 +437,24 @@ fn zip_groups(
         });
     }
     Catalog::from_channels(channels)
+}
+
+fn load_candidate_metadata(path: &Path) -> HashMap<String, SourceMetadata> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(error) => {
+            warn!(path = %path.display(), %error, "failed to read candidate metadata; auto copy will stay disabled");
+            return HashMap::new();
+        }
+    };
+    match serde_json::from_str::<HashMap<String, SourceMetadata>>(&text) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            warn!(path = %path.display(), %error, "invalid candidate metadata; auto copy will stay disabled");
+            HashMap::new()
+        }
+    }
 }
 
 fn load_candidates_json(path: &Path) -> Result<Catalog> {
@@ -459,7 +489,7 @@ fn load_candidates_json(path: &Path) -> Result<Catalog> {
             }
         }
         for raw_candidate in raw_candidates {
-            let (url, supplied_id, headers, origin) = raw_candidate.into_parts();
+            let (url, supplied_id, headers, origin, metadata) = raw_candidate.into_parts();
             let playback_url = strip_extra_info(&url).to_string();
             if playback_url.is_empty() {
                 continue;
@@ -488,6 +518,7 @@ fn load_candidates_json(path: &Path) -> Result<Catalog> {
                     url: playback_url,
                     headers,
                     origin,
+                    metadata,
                 });
             }
         }
@@ -571,6 +602,18 @@ enum RawCandidate {
         headers: BTreeMap<String, serde_json::Value>,
         #[serde(default)]
         origin: Option<String>,
+        #[serde(default)]
+        video_codec: Option<String>,
+        #[serde(default)]
+        audio_codec: Option<String>,
+        #[serde(default)]
+        resolution: Option<String>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        fps: Option<f64>,
     },
 }
 
@@ -582,14 +625,27 @@ impl RawCandidate {
         Option<String>,
         BTreeMap<String, String>,
         SourceOrigin,
+        SourceMetadata,
     ) {
         match self {
-            Self::Url(url) => (url, None, BTreeMap::new(), SourceOrigin::Candidates),
+            Self::Url(url) => (
+                url,
+                None,
+                BTreeMap::new(),
+                SourceOrigin::Candidates,
+                SourceMetadata::default(),
+            ),
             Self::Object {
                 url,
                 id,
                 headers,
                 origin,
+                video_codec,
+                audio_codec,
+                resolution,
+                width,
+                height,
+                fps,
             } => {
                 let headers = headers
                     .into_iter()
@@ -606,10 +662,27 @@ impl RawCandidate {
                     Some("subscribe") => SourceOrigin::Subscribe,
                     _ => SourceOrigin::Candidates,
                 };
-                (url, id, headers, origin)
+                let (parsed_width, parsed_height) = resolution
+                    .as_deref()
+                    .and_then(parse_resolution_pair)
+                    .unwrap_or((None, None));
+                let metadata = SourceMetadata {
+                    video_codec,
+                    audio_codec,
+                    width: width.or(parsed_width),
+                    height: height.or(parsed_height),
+                    fps,
+                };
+                (url, id, headers, origin, metadata)
             }
         }
     }
+}
+
+fn parse_resolution_pair(value: &str) -> Option<(Option<u32>, Option<u32>)> {
+    let normalized = value.trim().replace(['X', '*'], "x");
+    let (width, height) = normalized.split_once('x')?;
+    Some((width.trim().parse().ok(), height.trim().parse().ok()))
 }
 
 fn extract_hls_id(url: &str) -> Option<String> {
@@ -766,7 +839,14 @@ mod tests {
                 "channel": "CCTV-1",
                 "category": "央视",
                 "sources": [
-                  {"url": "http://example.com/a.m3u8", "headers": {"User-Agent": "test"}},
+                  {
+                    "url": "http://example.com/a.m3u8",
+                    "headers": {"User-Agent": "test"},
+                    "video_codec": "avc1.64001f",
+                    "audio_codec": "mp4a.40.2",
+                    "resolution": "1920x1080",
+                    "fps": 25.0
+                  },
                   "http://example.com/b.m3u8"
                 ]
               }
@@ -781,6 +861,45 @@ mod tests {
             vec![("User-Agent".to_string(), Some("test".to_string()))],
         );
         assert_eq!(catalog.channels()[0].candidates[0].id, expected);
+        let metadata = &catalog.channels()[0].candidates[0].metadata;
+        assert_eq!(metadata.video_codec.as_deref(), Some("avc1.64001f"));
+        assert_eq!(metadata.audio_codec.as_deref(), Some("mp4a.40.2"));
+        assert_eq!(metadata.width, Some(1920));
+        assert_eq!(metadata.height, Some(1080));
+        assert_eq!(metadata.fps, Some(25.0));
+        assert_eq!(metadata.canonical_video_codec().as_deref(), Some("h264"));
+    }
+
+    #[test]
+    fn loads_update_candidate_metadata_by_stable_id() {
+        let directory = tempdir().expect("temp dir must be created");
+        let url = "http://example.com/live.m3u8";
+        let id = stable_result_id(url, Vec::<(String, Option<String>)>::new());
+        fs::write(
+            directory.path().join("result.txt"),
+            format!("央视,#genre#\nCCTV-1,{url}\n"),
+        )
+        .expect("result fixture must be written");
+        fs::write(
+            directory.path().join("hls.txt"),
+            format!("央视,#genre#\nCCTV-1,http://home.lan:28000/hls/{id}.m3u8\n"),
+        )
+        .expect("hls fixture must be written");
+        fs::create_dir_all(directory.path().join("data")).expect("data dir");
+        fs::write(
+            directory.path().join("data").join("candidate-metadata.json"),
+            format!(
+                r#"{{"{id}":{{"video_codec":"h264","audio_codec":"aac","width":1920,"height":1080,"fps":25.0}}}}"#
+            ),
+        )
+        .expect("metadata fixture must be written");
+
+        let catalog = Catalog::load(directory.path(), None).expect("catalog must load");
+        let metadata = &catalog.channels()[0].candidates[0].metadata;
+        assert_eq!(metadata.video_codec.as_deref(), Some("h264"));
+        assert_eq!(metadata.width, Some(1920));
+        assert_eq!(metadata.height, Some(1080));
+        assert_eq!(metadata.fps, Some(25.0));
     }
 
     #[test]

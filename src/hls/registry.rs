@@ -13,7 +13,7 @@ use crate::catalog::Catalog;
 use crate::config::Settings;
 use crate::domain::channel::ChannelKey;
 use crate::hls::channel_actor::{ChannelHandle, ChannelSnapshot, spawn_channel_actor};
-use crate::hls::producer::{ProducerConfig, detect_normalize_encoder};
+use crate::hls::producer::{NormalizePipeline, ProducerConfig, detect_normalize_pipeline};
 use crate::hls::segment_store::{SegmentEntry, SegmentStore, segment_name};
 
 struct RuntimeCatalog {
@@ -50,12 +50,14 @@ impl Registry {
         tokio::fs::create_dir_all(&hls_root).await?;
 
         let mut producer_config = ProducerConfig::from_settings(&settings, runtime_dir.clone());
-        producer_config.normalize_encoder = detect_normalize_encoder(&settings).await;
+        producer_config.normalize_pipeline = detect_normalize_pipeline(&settings).await;
         let (profile_name, encoder_name) = match settings.transcode_mode {
             crate::config::TranscodeMode::Copy => ("copy", "copy"),
-            crate::config::TranscodeMode::Auto | crate::config::TranscodeMode::Normalize => {
-                ("normalize", producer_config.normalize_encoder.ffmpeg_name())
-            }
+            crate::config::TranscodeMode::Auto => ("auto", "auto"),
+            crate::config::TranscodeMode::Normalize => (
+                "normalize",
+                producer_config.normalize_pipeline.ffmpeg_name(),
+            ),
         };
 
         let budget = Arc::new(Semaphore::new(settings.max_streams));
@@ -175,9 +177,14 @@ impl Registry {
         self.inner.profile_name
     }
 
-    /// Returns the active video encoder name (`copy`, `h264_qsv`, or `libx264`).
+    /// Returns the active video encoder name (`copy`, `auto`, `h264_qsv`, or `libx264`).
     pub fn encoder_name(&self) -> &'static str {
         self.inner.encoder_name
+    }
+
+    /// Returns the normalize pipeline selected during startup smoke tests.
+    pub fn normalize_pipeline(&self) -> NormalizePipeline {
+        self.inner.producer_config.normalize_pipeline
     }
 
     /// Returns the current producer-budget usage.

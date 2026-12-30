@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::config::{Settings, TranscodeMode};
-use crate::domain::source::CandidateSource;
+use crate::domain::source::{CandidateSource, SourceMetadata};
 
 /// Video encoder selected for normalize/transcode output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +38,125 @@ impl EncoderKind {
     }
 }
 
+/// Concrete normalize pipeline chosen after the startup smoke tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormalizePipeline {
+    /// QSV hardware decode + hardware VPP framerate/format conversion + QSV encode.
+    QsvHardwareDecode,
+    /// Compatibility path: CPU decode + QSV encode.
+    QsvCpuDecode,
+    /// Universal fallback: CPU decode + libx264 encode.
+    Libx264,
+}
+
+impl NormalizePipeline {
+    /// Returns the encoder used by this pipeline.
+    pub fn encoder_kind(self) -> EncoderKind {
+        match self {
+            Self::QsvHardwareDecode | Self::QsvCpuDecode => EncoderKind::Qsv,
+            Self::Libx264 => EncoderKind::Libx264,
+        }
+    }
+
+    /// Returns the ffmpeg encoder name.
+    pub fn ffmpeg_name(self) -> &'static str {
+        self.encoder_kind().ffmpeg_name()
+    }
+
+    /// Returns the stable structured-log/API name of the pipeline.
+    pub fn pipeline_name(self) -> &'static str {
+        match self {
+            Self::QsvHardwareDecode => "qsv_hw_decode",
+            Self::QsvCpuDecode => "qsv_cpu_decode",
+            Self::Libx264 => "libx264",
+        }
+    }
+
+    /// Returns true when decode and rate/format conversion happen on QSV frames.
+    pub fn hardware_decode(self) -> bool {
+        matches!(self, Self::QsvHardwareDecode)
+    }
+
+    /// Returns the next compatible fallback when a per-source attempt fails.
+    pub fn fallback(self) -> Option<Self> {
+        match self {
+            Self::QsvHardwareDecode => Some(Self::QsvCpuDecode),
+            Self::QsvCpuDecode | Self::Libx264 => None,
+        }
+    }
+}
+
+/// Per-channel decision for video handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoStrategy {
+    /// Stream-copy the video and only normalize audio to AAC stereo.
+    Copy,
+    /// Decode and re-encode video to a uniform H.264/AAC output.
+    Normalize,
+}
+
+impl VideoStrategy {
+    /// Returns the profile name used by logs and runtime snapshots.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Normalize => "normalize",
+        }
+    }
+}
+
+/// Per-channel video strategy and concrete normalize pipeline for one spawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProducerProfile {
+    pub video_strategy: VideoStrategy,
+    pub normalize_pipeline: NormalizePipeline,
+}
+
+/// Resolves a channel's video strategy conservatively.
+///
+/// `Copy` and `Normalize` are explicit operator overrides. `Auto` only copies
+/// when every candidate has complete, uniform H.264 codec/resolution/fps
+/// metadata; any missing or conflicting field falls back to normalize.
+pub fn resolve_video_strategy(
+    mode: TranscodeMode,
+    candidates: &[CandidateSource],
+) -> VideoStrategy {
+    match mode {
+        TranscodeMode::Copy => VideoStrategy::Copy,
+        TranscodeMode::Normalize => VideoStrategy::Normalize,
+        TranscodeMode::Auto if auto_copy_is_safe(candidates) => VideoStrategy::Copy,
+        TranscodeMode::Auto => VideoStrategy::Normalize,
+    }
+}
+
+fn auto_copy_is_safe(candidates: &[CandidateSource]) -> bool {
+    let Some((first_codec, first_width, first_height, first_fps)) = candidates
+        .first()
+        .and_then(|candidate| copy_signature(&candidate.metadata))
+    else {
+        return false;
+    };
+    candidates.iter().all(|candidate| {
+        copy_signature(&candidate.metadata).is_some_and(|(codec, width, height, fps)| {
+            codec == first_codec
+                && width == first_width
+                && height == first_height
+                && (fps - first_fps).abs() <= 0.01
+        })
+    })
+}
+
+fn copy_signature(metadata: &SourceMetadata) -> Option<(String, u32, u32, f64)> {
+    if !metadata.has_complete_video_info() {
+        return None;
+    }
+    let codec = metadata.canonical_video_codec()?;
+    if codec != "h264" {
+        return None;
+    }
+    Some((codec, metadata.width?, metadata.height?, metadata.fps?))
+}
+
 /// Immutable settings shared by every producer.
 #[derive(Debug, Clone)]
 pub struct ProducerConfig {
@@ -45,7 +164,7 @@ pub struct ProducerConfig {
     pub segment_seconds: f64,
     pub input_realtime: bool,
     pub transcode_mode: TranscodeMode,
-    pub normalize_encoder: EncoderKind,
+    pub normalize_pipeline: NormalizePipeline,
     pub poll_interval: Duration,
     pub runtime_dir: PathBuf,
 }
@@ -58,7 +177,7 @@ impl ProducerConfig {
             segment_seconds: settings.segment_seconds,
             input_realtime: settings.input_realtime,
             transcode_mode: settings.transcode_mode,
-            normalize_encoder: EncoderKind::Libx264,
+            normalize_pipeline: NormalizePipeline::Libx264,
             poll_interval: Duration::from_millis(settings.poll_interval_ms),
             runtime_dir,
         }
@@ -86,6 +205,10 @@ pub enum ProducerEvent {
     Error {
         generation: u64,
         immediate: bool,
+        message: String,
+    },
+    PipelineError {
+        generation: u64,
         message: String,
     },
     Exited {
@@ -136,27 +259,57 @@ impl Drop for ProducerHandle {
     }
 }
 
-/// Chooses a working normalize encoder. QSV is only considered on Linux and
-/// only after both `-encoders` discovery and a tiny real encode smoke test.
-pub async fn detect_normalize_encoder(settings: &Settings) -> EncoderKind {
-    if cfg!(target_os = "linux") && settings.transcode_mode != TranscodeMode::Copy {
-        if qsv_is_available(&settings.ffmpeg_path).await {
-            info!(
-                encoder = "h264_qsv",
-                "normalize encoder selected after smoke test"
-            );
-            return EncoderKind::Qsv;
-        }
+/// Chooses a working normalize pipeline. QSV is only considered on Linux and
+/// requires a real QSV encode smoke test; hardware decode is enabled only when
+/// a second smoke test decodes QSV-generated H.264 through the same hardware
+/// VPP/rate-conversion path.
+pub async fn detect_normalize_pipeline(settings: &Settings) -> NormalizePipeline {
+    if !cfg!(target_os = "linux") || settings.transcode_mode == TranscodeMode::Copy {
+        debug!(
+            encoder = "libx264",
+            pipeline = "libx264",
+            "normalize pipeline selected"
+        );
+        return NormalizePipeline::Libx264;
+    }
+
+    let Some(encoded_sample) = qsv_encode_smoke(&settings.ffmpeg_path).await else {
         warn!(
             encoder = "libx264",
-            "h264_qsv unavailable or failed smoke test; falling back"
+            "h264_qsv unavailable or failed encode smoke test; falling back"
+        );
+        return NormalizePipeline::Libx264;
+    };
+
+    if settings.qsv_hw_decode {
+        if qsv_decode_smoke(&settings.ffmpeg_path, &encoded_sample).await {
+            info!(
+                encoder = "h264_qsv",
+                pipeline = "qsv_hw_decode",
+                hardware_decode = true,
+                filter = "vpp_qsv",
+                "normalize pipeline selected after decode+encode smoke test"
+            );
+            return NormalizePipeline::QsvHardwareDecode;
+        }
+        warn!(
+            encoder = "h264_qsv",
+            pipeline = "qsv_cpu_decode",
+            hardware_decode = false,
+            "QSV hardware decode smoke test failed; using CPU decode + QSV encode"
+        );
+    } else {
+        info!(
+            encoder = "h264_qsv",
+            pipeline = "qsv_cpu_decode",
+            hardware_decode = false,
+            "QSV hardware decode disabled by configuration; using CPU decode + QSV encode"
         );
     }
-    debug!(encoder = "libx264", "normalize encoder selected");
-    EncoderKind::Libx264
+    NormalizePipeline::QsvCpuDecode
 }
 
-async fn qsv_is_available(ffmpeg_path: &Path) -> bool {
+async fn qsv_encode_smoke(ffmpeg_path: &Path) -> Option<Vec<u8>> {
     let encoders = match tokio::time::timeout(
         Duration::from_secs(4),
         Command::new(ffmpeg_path)
@@ -168,16 +321,16 @@ async fn qsv_is_available(ffmpeg_path: &Path) -> bool {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => {
             warn!(%error, "failed to query ffmpeg encoders for QSV");
-            return false;
+            return None;
         }
         Err(_) => {
             warn!("timed out querying ffmpeg encoders for QSV");
-            return false;
+            return None;
         }
     };
     let listing = String::from_utf8_lossy(&encoders.stdout);
-    if !listing.contains("h264_qsv") {
-        return false;
+    if !encoders.status.success() || !listing.contains("h264_qsv") {
+        return None;
     }
 
     let smoke = Command::new(ffmpeg_path)
@@ -186,30 +339,90 @@ async fn qsv_is_available(ffmpeg_path: &Path) -> bool {
             "-loglevel",
             "error",
             "-nostdin",
+            "-init_hw_device",
+            "qsv=hw",
             "-f",
             "lavfi",
             "-i",
-            "color=c=black:s=64x64:r=5",
+            "color=c=black:s=64x64:r=25:d=0.4",
+            "-vf",
+            "format=nv12,hwupload=extra_hw_frames=64",
             "-frames:v",
             "2",
             "-c:v",
             "h264_qsv",
             "-g",
-            "50",
+            "25",
             "-bf",
             "0",
             "-forced_idr",
             "1",
             "-f",
-            "null",
-            "-",
+            "h264",
+            "pipe:1",
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .output();
-    matches!(tokio::time::timeout(Duration::from_secs(5), smoke).await, Ok(Ok(output)) if output.status.success())
+    match tokio::time::timeout(Duration::from_secs(5), smoke).await {
+        Ok(Ok(output)) if output.status.success() && !output.stdout.is_empty() => {
+            Some(output.stdout)
+        }
+        _ => None,
+    }
+}
+
+async fn qsv_decode_smoke(ffmpeg_path: &Path, sample: &[u8]) -> bool {
+    let attempt = async {
+        let mut child = Command::new(ffmpeg_path)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-init_hw_device",
+                "qsv=hw",
+                "-hwaccel",
+                "qsv",
+                "-hwaccel_output_format",
+                "qsv",
+                "-f",
+                "h264",
+                "-i",
+                "pipe:0",
+                "-vf",
+                "vpp_qsv=framerate=25:format=nv12",
+                "-c:v",
+                "h264_qsv",
+                "-g",
+                "25",
+                "-bf",
+                "0",
+                "-forced_idr",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing qsv smoke stdin")
+        })?;
+        stdin.write_all(sample).await?;
+        drop(stdin);
+        let output = child.wait_with_output().await?;
+        Ok::<bool, std::io::Error>(output.status.success())
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), attempt).await,
+        Ok(Ok(true))
+    )
 }
 
 /// Spawns one ffmpeg producer and its manifest/stderr/progress supervisors.
@@ -219,6 +432,7 @@ pub fn spawn_producer(
     source_index: usize,
     source: &CandidateSource,
     config: &ProducerConfig,
+    profile: ProducerProfile,
     event_tx: mpsc::Sender<ProducerEvent>,
 ) -> ProducerHandle {
     let cancel = CancellationToken::new();
@@ -233,6 +447,7 @@ pub fn spawn_producer(
             source_index,
             &source,
             &config,
+            profile,
             event_tx,
             handle_cancel,
         )
@@ -245,12 +460,14 @@ pub fn spawn_producer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_producer(
     generation: u64,
     channel_key: &str,
     source_index: usize,
     source: &CandidateSource,
     config: &ProducerConfig,
+    profile: ProducerProfile,
     event_tx: mpsc::Sender<ProducerEvent>,
     cancel: CancellationToken,
 ) {
@@ -277,7 +494,7 @@ async fn run_producer(
 
     let list_path = attempt_dir.join("producer.m3u8");
     let segment_pattern = attempt_dir.join("seg-%06d.ts");
-    let mut command = build_ffmpeg_command(source, config, &list_path, &segment_pattern);
+    let mut command = build_ffmpeg_command(source, config, profile, &list_path, &segment_pattern);
 
     #[cfg(unix)]
     command.process_group(0);
@@ -414,6 +631,7 @@ async fn finish_reader(task: Option<JoinHandle<()>>) {
 fn build_ffmpeg_command(
     source: &CandidateSource,
     config: &ProducerConfig,
+    profile: ProducerProfile,
     list_path: &Path,
     segment_pattern: &Path,
 ) -> Command {
@@ -428,6 +646,17 @@ fn build_ffmpeg_command(
         .arg("pipe:1")
         .arg("-nostats");
 
+    if profile.video_strategy == VideoStrategy::Normalize
+        && profile.normalize_pipeline.hardware_decode()
+    {
+        command
+            .arg("-init_hw_device")
+            .arg("qsv=hw")
+            .arg("-hwaccel")
+            .arg("qsv")
+            .arg("-hwaccel_output_format")
+            .arg("qsv");
+    }
     if config.input_realtime {
         command.arg("-re");
     }
@@ -445,16 +674,32 @@ fn build_ffmpeg_command(
     command.arg("-map").arg("0:v:0?").arg("-map").arg("0:a:0?");
 
     let gop = (config.segment_seconds * 25.0).round().max(1.0) as u32;
-    match config.transcode_mode {
-        TranscodeMode::Copy => {
+    let force_key_frames = format!("expr:gte(t,n_forced*{:.3})", config.segment_seconds);
+    match profile.video_strategy {
+        VideoStrategy::Copy => {
             command
                 .arg("-c:v")
                 .arg("copy")
                 .arg("-bsf:v")
                 .arg("dump_extra");
         }
-        TranscodeMode::Normalize | TranscodeMode::Auto => match config.normalize_encoder {
-            EncoderKind::Qsv => {
+        VideoStrategy::Normalize => match profile.normalize_pipeline {
+            NormalizePipeline::QsvHardwareDecode => {
+                command
+                    .arg("-vf")
+                    .arg("vpp_qsv=framerate=25:format=nv12")
+                    .arg("-c:v")
+                    .arg("h264_qsv")
+                    .arg("-g")
+                    .arg(gop.to_string())
+                    .arg("-bf")
+                    .arg("0")
+                    .arg("-forced_idr")
+                    .arg("1")
+                    .arg("-force_key_frames")
+                    .arg(&force_key_frames);
+            }
+            NormalizePipeline::QsvCpuDecode => {
                 command
                     .arg("-c:v")
                     .arg("h264_qsv")
@@ -467,12 +712,9 @@ fn build_ffmpeg_command(
                     .arg("-r")
                     .arg("25")
                     .arg("-force_key_frames")
-                    .arg(format!(
-                        "expr:gte(t,n_forced*{:.3})",
-                        config.segment_seconds
-                    ));
+                    .arg(&force_key_frames);
             }
-            EncoderKind::Libx264 => {
+            NormalizePipeline::Libx264 => {
                 command
                     .arg("-c:v")
                     .arg("libx264")
@@ -493,10 +735,7 @@ fn build_ffmpeg_command(
                     .arg("-r")
                     .arg("25")
                     .arg("-force_key_frames")
-                    .arg(format!(
-                        "expr:gte(t,n_forced*{:.3})",
-                        config.segment_seconds
-                    ));
+                    .arg(&force_key_frames);
             }
         },
     }
@@ -582,6 +821,7 @@ fn spawn_stderr_reader(
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
         let mut reported_immediate_error = false;
+        let mut reported_pipeline_error = false;
         while let Ok(Some(line)) = reader.next_line().await {
             let line = line.trim().to_string();
             if line.is_empty() {
@@ -602,6 +842,19 @@ fn spawn_stderr_reader(
                 info!(target: "iptv_rs::ffmpeg", channel = %channel_key, generation, stderr = %line, "ffmpeg stderr");
             }
 
+            if !reported_pipeline_error && is_qsv_hw_decode_error(&line) {
+                reported_pipeline_error = true;
+                if event_tx
+                    .send(ProducerEvent::PipelineError {
+                        generation,
+                        message: line.clone(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             if let Some(immediate) = classify_error(&line) {
                 if !immediate || !reported_immediate_error {
                     reported_immediate_error |= immediate;
@@ -620,6 +873,20 @@ fn spawn_stderr_reader(
             }
         }
     })
+}
+
+fn is_qsv_hw_decode_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let qsv_decoder_context =
+        lower.contains("qsv") || lower.contains("dec:h264_qsv") || lower.contains("dec:hevc_qsv");
+    qsv_decoder_context
+        && (lower.contains("error submitting packet to decoder")
+            || lower.contains("error querying io surface")
+            || lower.contains("video_get_buffer")
+            || lower.contains("error initializing a qsv decoder")
+            || lower.contains("decoding error")
+            || lower.contains("failed setup for format qsv")
+            || lower.contains("hwaccel format not supported"))
 }
 
 fn classify_error(line: &str) -> Option<bool> {
@@ -820,7 +1087,74 @@ fn libc_sigkill() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_segment_list;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use super::{
+        NormalizePipeline, ProducerConfig, ProducerProfile, VideoStrategy, build_ffmpeg_command,
+        is_qsv_hw_decode_error, parse_segment_list, resolve_video_strategy,
+    };
+    use crate::config::TranscodeMode;
+    use crate::domain::source::{CandidateSource, SourceMetadata, SourceOrigin};
+
+    fn candidate(id: &str, metadata: SourceMetadata) -> CandidateSource {
+        CandidateSource {
+            id: id.to_string(),
+            url: format!("http://example.com/{id}.m3u8"),
+            headers: BTreeMap::new(),
+            origin: SourceOrigin::Subscribe,
+            metadata,
+        }
+    }
+
+    fn h264_metadata(width: u32, height: u32, fps: f64) -> SourceMetadata {
+        SourceMetadata {
+            video_codec: Some("h264".to_string()),
+            audio_codec: Some("aac".to_string()),
+            width: Some(width),
+            height: Some(height),
+            fps: Some(fps),
+        }
+    }
+
+    fn producer_config() -> ProducerConfig {
+        ProducerConfig {
+            ffmpeg_path: PathBuf::from("ffmpeg"),
+            segment_seconds: 3.0,
+            input_realtime: false,
+            transcode_mode: TranscodeMode::Normalize,
+            normalize_pipeline: NormalizePipeline::QsvHardwareDecode,
+            poll_interval: Duration::from_millis(100),
+            runtime_dir: PathBuf::from("/tmp/iptv-rs-test"),
+        }
+    }
+
+    fn command_args(strategy: VideoStrategy, pipeline: NormalizePipeline) -> Vec<String> {
+        let source = candidate("one", SourceMetadata::default());
+        let config = producer_config();
+        let command = build_ffmpeg_command(
+            &source,
+            &config,
+            ProducerProfile {
+                video_strategy: strategy,
+                normalize_pipeline: pipeline,
+            },
+            std::path::Path::new("/tmp/list.m3u8"),
+            std::path::Path::new("/tmp/seg-%06d.ts"),
+        );
+        command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn value_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
+    }
 
     #[test]
     fn parses_live_ffmpeg_segment_list() {
@@ -829,5 +1163,124 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].1, "seg-000000.ts");
         assert!((parsed[0].0 - 1.021333).abs() < 1e-9);
+    }
+
+    #[test]
+    fn auto_copy_requires_complete_uniform_h264_metadata() {
+        let candidates = vec![
+            candidate("a", h264_metadata(1920, 1080, 25.0)),
+            candidate("b", h264_metadata(1920, 1080, 25.0)),
+        ];
+        assert_eq!(
+            resolve_video_strategy(TranscodeMode::Auto, &candidates),
+            VideoStrategy::Copy
+        );
+
+        let mut mixed_resolution = candidates.clone();
+        mixed_resolution[1].metadata = h264_metadata(1280, 720, 25.0);
+        assert_eq!(
+            resolve_video_strategy(TranscodeMode::Auto, &mixed_resolution),
+            VideoStrategy::Normalize
+        );
+
+        let mut missing = candidates.clone();
+        missing[1].metadata.video_codec = None;
+        assert_eq!(
+            resolve_video_strategy(TranscodeMode::Auto, &missing),
+            VideoStrategy::Normalize
+        );
+
+        let mut hevc = candidates;
+        hevc[1].metadata.video_codec = Some("hevc".to_string());
+        assert_eq!(
+            resolve_video_strategy(TranscodeMode::Auto, &hevc),
+            VideoStrategy::Normalize
+        );
+    }
+
+    #[test]
+    fn explicit_copy_and_normalize_modes_override_metadata() {
+        let missing = vec![candidate("a", SourceMetadata::default())];
+        assert_eq!(
+            resolve_video_strategy(TranscodeMode::Copy, &missing),
+            VideoStrategy::Copy
+        );
+        let uniform = vec![
+            candidate("a", h264_metadata(1920, 1080, 25.0)),
+            candidate("b", h264_metadata(1920, 1080, 25.0)),
+        ];
+        assert_eq!(
+            resolve_video_strategy(TranscodeMode::Normalize, &uniform),
+            VideoStrategy::Normalize
+        );
+    }
+
+    #[test]
+    fn qsv_hardware_decode_uses_vpp_and_keeps_three_second_keyframes() {
+        let args = command_args(
+            VideoStrategy::Normalize,
+            NormalizePipeline::QsvHardwareDecode,
+        );
+        assert_eq!(value_after(&args, "-init_hw_device"), Some("qsv=hw"));
+        assert_eq!(value_after(&args, "-hwaccel"), Some("qsv"));
+        assert_eq!(value_after(&args, "-hwaccel_output_format"), Some("qsv"));
+        assert_eq!(
+            value_after(&args, "-vf"),
+            Some("vpp_qsv=framerate=25:format=nv12")
+        );
+        assert_eq!(value_after(&args, "-c:v"), Some("h264_qsv"));
+        assert_eq!(value_after(&args, "-g"), Some("75"));
+        assert_eq!(value_after(&args, "-bf"), Some("0"));
+        assert_eq!(value_after(&args, "-forced_idr"), Some("1"));
+        assert_eq!(
+            value_after(&args, "-force_key_frames"),
+            Some("expr:gte(t,n_forced*3.000)")
+        );
+        assert!(
+            args.iter().position(|arg| arg == "-init_hw_device")
+                < args.iter().position(|arg| arg == "-i"),
+            "hardware device must be initialized before the input: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "-r"),
+            "unexpected -r: {args:?}"
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("hwdownload") || arg.contains("scale")),
+            "hardware frames must not drop to CPU filters: {args:?}"
+        );
+    }
+
+    #[test]
+    fn recognizes_qsv_hardware_decode_failures_without_matching_encoder_warnings() {
+        assert!(is_qsv_hw_decode_error(
+            "[h264_qsv] Error querying IO surface: unsupported (-3)"
+        ));
+        assert!(is_qsv_hw_decode_error(
+            "[vist#0:0/h264] [dec:h264_qsv] Error submitting packet to decoder: Function not implemented"
+        ));
+        assert!(is_qsv_hw_decode_error(
+            "[h264_qsv] video_get_buffer: image parameters invalid"
+        ));
+        assert!(!is_qsv_hw_decode_error(
+            "[h264_qsv] Warning during encoding: incompatible video parameters (5)"
+        ));
+        assert!(!is_qsv_hw_decode_error(
+            "[vist#0:0/aac] Error submitting packet to decoder: Invalid data found"
+        ));
+    }
+
+    #[test]
+    fn qsv_cpu_decode_fallback_keeps_existing_software_rate_conversion() {
+        let args = command_args(VideoStrategy::Normalize, NormalizePipeline::QsvCpuDecode);
+        assert!(!args.iter().any(|arg| arg == "-hwaccel"));
+        assert_eq!(value_after(&args, "-c:v"), Some("h264_qsv"));
+        assert_eq!(value_after(&args, "-r"), Some("25"));
+        assert_eq!(
+            value_after(&args, "-force_key_frames"),
+            Some("expr:gte(t,n_forced*3.000)")
+        );
     }
 }

@@ -911,6 +911,8 @@ fn build_runtime_json(state: &AppState) -> Value {
         "idle_timeout": state.registry.settings().idle_seconds,
         "profile": state.registry.profile_name(),
         "encoder": state.registry.encoder_name(),
+        "normalize_pipeline": state.registry.normalize_pipeline().pipeline_name(),
+        "qsv_hw_decode": state.registry.normalize_pipeline().hardware_decode(),
         "max_streams": max_streams,
         "active_count": active_count,
         "starting_count": starting_count,

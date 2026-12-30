@@ -257,10 +257,11 @@ ChannelActor(ChannelKey)
 
 - 一个 `SourceProducer` 负责一个候选 URL：启动 ffmpeg，拉 HLS/RTMP/RTSP/FLV/本地文件，输出独立 MPEG-TS 分片到一个临时目录；输出一个 `SegmentReady` 事件给 channel actor。
 - `SegmentProducer` 接口只暴露分片元数据（seq、时长、源 ID、是否独立 keyframe、codec/分辨率/音频参数、到达时间、错误），便于以后替换为纯 Rust pass-through 实现。
-- **profile 选择**：每频道在候选池选定后决定统一输出 profile：
-  - `copy`：所有候选均为 H.264/AAC、分辨率/fps 在目标客户端兼容范围内。ffmpeg 视频 `-c:v copy -bsf:v dump_extra`，音频 `-c:a aac -b:a 128k -ac 2`；分片必须从独立 keyframe 开始并包含必要 SPS/PPS。
-  - `normalize`：候选含 HEVC/AV1/MPEG-2/MP2/AC3、分辨率或帧率差异大，或处于高兼容性模式。统一转 H.264/AAC 2ch，优先 `h264_qsv`，失败尝试 `h264_vaapi`（M2 先做能力探测，失败回退），最终 `libx264`；分辨率/帧率/码率在频道 profile 中固定。
-- **QSV 参数建议**：保留当前补丁采用的 QSV 约束（`-g` 与目标 GOP 匹配、`-bf 0`、`-forced_idr 1`），并用真实分片验证而非只看进程存活；不要直接把 `-preset veryfast` 假定为所有 QSV 版本都接受，启动时做 `ffmpeg -encoders` + 小型 smoke test，失败自动降级。转码 profile 设 `-force_key_frames expr:gte(t,n_forced*segment_seconds)`；M2 沿用 3s 分片以兼容当前 TV，若做低延迟档可配置 2s。
+- **profile 选择**：每频道在候选池选定后决定统一输出 profile，同一频道内所有源保持同一策略：
+  - `copy`：显式 `transcode_mode=copy` 可强制；`auto` 仅在频道**全部**候选具有完整且一致的元数据（规范化 video codec 为 H.264/AVC、width/height、fps，fps 容差 0.01）时选择 copy。缺少任一字段或存在冲突一律归一化，绝不根据“看起来像 H.264”猜测。ffmpeg 视频 `-c:v copy -bsf:v dump_extra`，音频 `-c:a aac -b:a 128k -ac 2`；分片必须从独立 keyframe 开始并包含必要 SPS/PPS。
+  - `normalize`：其余情况或显式 `transcode_mode=normalize`。统一转 H.264/AAC 2ch，分辨率不变，帧率固定为 25fps；音频统一 AAC 2ch。
+- **QSV 完整硬件管线（M6）**：Linux 启动时分别 smoke test `h264_qsv` 编码和“QSV 解码 + `vpp_qsv` + QSV 编码”。通过后使用 `-init_hw_device qsv=hw -hwaccel qsv -hwaccel_output_format qsv` 解码，`-vf vpp_qsv=framerate=25:format=nv12` 在 QSV 视频内存中完成帧率/格式转换，再 `-c:v h264_qsv`；`-g`/`-bf 0`/`-forced_idr 1`/`-force_key_frames expr:gte(t,n_forced*segment_seconds)` 保持 3s keyframe 对齐。硬解路径不得回落到 CPU `scale`/`hwdownload`，也不要保留 CPU `-r 25`。
+- **QSV 回退**：编码 smoke 失败或非 Linux 用 `libx264`；硬解 smoke 失败或 `qsv_hw_decode=false` 用 CPU 解码 + `h264_qsv`；运行时源触发 QSV 解码错误（例如 10bit H.264）时同一源重试一次 CPU 解码 + QSV 编码，再按源健康切源。`--no-qsv-hw-decode` / `IPTV_RS_QSV_HW_DECODE=false` 可用于 A/B 或紧急关闭。
 - **音频**：所有 profile 都统一输出 AAC 2ch；copy 视频也转 AAC，解决 AC3/5.1 经 RTMP/TS 无声问题（当前生产已用 `-ac 2` 验证）。
 - **首播**：不要把 GOP 设成 250；转码强制每 3s（或 2s 低延迟档）关键帧，copy 模式要求源 keyframe 间隔满足上限；分片文件必须是完整可独立解码的 TS，不能把半写文件暴露给播放器。
 - **失败探测**：ffmpeg 进程存活不等于成功。必须观察至少 1 个有效分片、每 3–5s 的 `progress` 心跳、输出时间戳前进；出现立即错误、编码器初始化失败、连续无分片、或首片超时（建议 8s）则标记该源失败并尝试下一个。
@@ -294,6 +295,8 @@ Candidate {
   live: HealthState       // EWMA、最近窗口、错误、stall
 }
 ```
+
+`update` 将选中候选的最小元数据（`video_codec/audio_codec/width/height/fps`）写入 `output/data/candidate-metadata.json`，以 `stable_result_id` 为 key；`Catalog::load` 读回并附到 `CandidateSource`。`candidates.json` 也接受同名字段。没有该 sidecar 的旧输出或缺失字段会保守地走 normalize。
 
 - **黑名单是硬过滤**：在任何测速/调度前移除（保留当前 74 个、大小写敏感的子串语义）。
 - **白名单是“优先 + 免测速过滤”，不是永久不可切换**：保留白名单条目的初始顺序/最高优先级和免测速过滤语义，但运行时健康评分仍参与；白名单源连续失败时允许切到下一候选。这样既兼容白名单人工选择，又解决“固定第一源卡顿导致电视永远不切”的结构性问题。
@@ -502,10 +505,10 @@ Switching
 
 ## 6. 风险与未决问题
 
-1. **QSV 在容器里的可用性与稳定性**：目前 Compose 挂载 `/dev/dri`、组 44/105，日志确实出现 `h264_qsv` 成功启动，`ffmpeg -encoders` 也有 `h264_qsv`/`h264_vaapi`；但 QSV session 上限、Alpine 驱动升级、`-preset`/`-g` 兼容性、GPU 被 Jellyfin 同时占用仍是风险。M2 必须做启动 smoke test、逐频道成功分片探测、QSV→VAAPI→libx264 fallback，并记录实际编码器（不能只记“已尝试”）。
+1. **QSV 硬件解码与长期稳定性**：M6 已在 NAS ffmpeg 8.1.4 实测 QSV 解码 + `vpp_qsv` + `h264_qsv` 编码，3/5 路 normalize 并发 CPU 约 41.5%/63.1%（同方法旧 `iptv-rs:m6` 约 149.9%/202.5%），10-bit 源可自动回退 CPU 解码 + QSV 编码（见 `docs/m6-gpu-validation.md`）。QSV session 上限、iHD/oneVPL 驱动升级、GPU 与 Jellyfin 共享、20 路/7 天稳定性仍是后续验证项；启动 smoke test、逐源回退和实际 pipeline 日志已保留。
 2. **可靠测速 ≠ 真实观看质量**：当前 2 秒/4MiB/末尾前两片测速无法判断晚高峰抖动、假台、循环台、占位画面、域名/TLS 波动。需要把实时分片健康、历史成功率、人工/截图/内容识别（后续）分开；不能把测速分数当作实时健康分。
 3. **hold-back 与首播/直播实时性的权衡**：6s holdback 会增加首播约 6s；不同电视客户端自己的缓冲、暂停、时移能力不同；若客户端频繁重新拉 m3u8，需保证 `MEDIA-SEQUENCE` 单调、segment URI 稳定和窗口淘汰正确。建议把 `holdback_seconds/startup_segments` 做成运维可调并观察端到端起播时间。
-4. **copy 模式的跨源兼容**：不同 H.264 profile、SPS/PPS、fps、分辨率、AAC 参数会在 `EXT-X-DISCONTINUITY` 后考验客户端；若电视/APP 处理 discontinuity 不完善，统一 QSV/软编 normalize 更稳，但 CPU/GPU 成本上升。需明确“省资源优先”还是“兼容优先”的频道 profile 策略。
+4. **copy 模式的跨源兼容**：不同 H.264 profile、SPS/PPS、fps、分辨率、AAC 参数会在 `EXT-X-DISCONTINUITY` 后考验客户端。M6 的 `auto` 只对完整且一致的 H.264 codec/分辨率/fps metadata 走 copy，缺失/冲突保守 normalize，并保留显式 copy override；当前 metadata 不含 H.264 profile/SPS/PPS，因此仍无法穷尽所有跨源差异。若电视/APP 对 discontinuity 处理不完善，生产可继续显式使用 normalize。
 5. **纯 Rust TS 聚合的成本**：M2 不建议自己实现完整 TS PTS/DTS/加密 HLS；`m3u8-rs` 只负责 playlist 解析，不等于 TS/fMP4 解复用器。后续 fast path 只对已验证的 HLS copy 源开放，异常时立刻回退 ffmpeg。
 6. **Logo/台标行为是现网隐藏兼容点**：当前 HTTP `/m3u`/`/hls/m3u` 硬编码重写外网 logo，`/epg/*` 也只对本地已有 logo 文件加外网图标；Rust 若改为本地 `/logo`，可能导致电视端 logo 变化，需要和用户确认是否作为修复还是严格 parity。
 7. **无脚本 UI/运维界面**：当前容器没有面向用户的交互式 Web UI（`desktop_ui` 存在于上游但未启用），配置和日志操作依赖容器/脚本；如果要求“不用脚本也能改源、看健康、手动切源”，M4 必须增加一个零外部依赖的内嵌 UI（或只提供严格只读状态页 + JSON API）。这一点是产品未决问题，不应在 M2 自行扩大范围。

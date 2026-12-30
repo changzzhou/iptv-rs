@@ -18,7 +18,7 @@ use iptv_rs::catalog::Catalog;
 use iptv_rs::compat::ids::stable_result_id;
 use iptv_rs::config::{Settings, TranscodeMode};
 use iptv_rs::domain::channel::{ChannelDefinition, ChannelKey};
-use iptv_rs::domain::source::{CandidateSource, SourceOrigin};
+use iptv_rs::domain::source::{CandidateSource, SourceMetadata, SourceOrigin};
 use m3u8_rs::{MediaPlaylist, Playlist};
 use serde_json::Value;
 use tempfile::tempdir;
@@ -343,6 +343,7 @@ fn make_channel(
             url,
             headers: BTreeMap::new(),
             origin: SourceOrigin::Hls,
+            metadata: SourceMetadata::default(),
         });
     }
     (
@@ -841,6 +842,99 @@ async fn e2e_copy_holdback_range_failover_static_and_idle() {
 
     app.stop().await;
     fake.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_auto_mode_copies_uniform_channels_and_normalizes_missing_metadata() {
+    let directory = tempdir().expect("temp dir");
+    let source_dir = directory.path().join("source");
+    std::fs::create_dir_all(&source_dir).expect("source dir");
+    let segments = generate_source_segments(&source_dir, "h264");
+    let (fake, _primary, _backup) = spawn_fake_hls(segments, 4).await;
+    let url_a = format!("{}/source/primary/index.m3u8?slot=a", fake.base_url);
+    let url_b = format!("{}/source/backup/index.m3u8?slot=b", fake.base_url);
+
+    let (mut copy_channel, copy_ids) = make_channel("自动策略", "参数一致", vec![url_a, url_b]);
+    for candidate in &mut copy_channel.candidates {
+        candidate.metadata = SourceMetadata {
+            video_codec: Some("avc1.64001f".to_string()),
+            audio_codec: Some("mp4a.40.2".to_string()),
+            width: Some(160),
+            height: Some(90),
+            fps: Some(20.0),
+        };
+    }
+    let (normalize_channel, normalize_ids) = make_channel(
+        "自动策略",
+        "参数缺失",
+        vec![format!(
+            "{}/source/primary/index.m3u8?slot=n",
+            fake.base_url
+        )],
+    );
+
+    let output_dir = directory.path().join("output");
+    std::fs::create_dir_all(&output_dir).expect("output dir");
+    let mut settings = base_settings(&output_dir, TranscodeMode::Auto);
+    settings.holdback_seconds = 0.5;
+    settings.max_streams = 2;
+    settings.idle_seconds = 10.0;
+    let app = RunningApp::start(
+        settings,
+        Catalog::from_channels(vec![copy_channel, normalize_channel]),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let copy_response = client
+        .get(format!("{}/hls/{}.m3u8", app.base_url, copy_ids[0]))
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .expect("auto copy playlist request");
+    assert_eq!(copy_response.status().as_u16(), StatusCode::OK.as_u16());
+    let _ = copy_response
+        .bytes()
+        .await
+        .expect("auto copy playlist bytes");
+    let runtime = runtime_json(&client, &app.base_url).await;
+    let copy_snapshot = &runtime["channels"][copy_channel_key("自动策略", "参数一致")];
+    assert_eq!(copy_snapshot["profile"], "copy");
+    assert_eq!(copy_snapshot["encoder"], "copy");
+    assert!(copy_snapshot["hardware_decode"].is_null());
+
+    let normalize_response = client
+        .get(format!("{}/hls/{}.m3u8", app.base_url, normalize_ids[0]))
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .expect("fallback normalize playlist request");
+    assert_eq!(
+        normalize_response.status().as_u16(),
+        StatusCode::OK.as_u16()
+    );
+    let _ = normalize_response
+        .bytes()
+        .await
+        .expect("fallback normalize playlist bytes");
+    let runtime = runtime_json(&client, &app.base_url).await;
+    let normalize_snapshot = &runtime["channels"][copy_channel_key("自动策略", "参数缺失")];
+    assert_eq!(normalize_snapshot["profile"], "normalize");
+    assert!(
+        matches!(
+            normalize_snapshot["encoder"].as_str(),
+            Some("h264_qsv" | "libx264")
+        ),
+        "unexpected encoder: {normalize_snapshot}"
+    );
+    assert!(normalize_snapshot["hardware_decode"].is_boolean());
+
+    app.stop().await;
+    fake.stop().await;
+}
+
+fn copy_channel_key(category: &str, name: &str) -> String {
+    ChannelKey::from_names(category, name).as_str().to_string()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

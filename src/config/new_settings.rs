@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use super::compat::{
-    normalize_public_url, parse_f64, parse_time_zone, parse_update_times, parse_usize,
+    normalize_public_url, parse_bool, parse_f64, parse_time_zone, parse_update_times, parse_usize,
 };
 use super::{Settings, TranscodeMode, UpdateMode};
 
@@ -35,6 +35,7 @@ pub struct CliOverrides {
     pub health_window_seconds: Option<f64>,
     pub segment_retention_seconds: Option<f64>,
     pub transcode_mode: Option<TranscodeMode>,
+    pub qsv_hw_decode: Option<bool>,
     pub ffmpeg_path: Option<std::path::PathBuf>,
     pub ffprobe_path: Option<std::path::PathBuf>,
     pub input_realtime: Option<bool>,
@@ -63,6 +64,7 @@ struct HlsSection {
     auto_switch_window_seconds: Option<f64>,
     segment_retention_seconds: Option<f64>,
     transcode_mode: Option<String>,
+    qsv_hw_decode: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -118,6 +120,7 @@ pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
         if let Some(value) = hls.transcode_mode {
             settings.transcode_mode = TranscodeMode::parse(&value)?;
         }
+        set_if_some(&mut settings.qsv_hw_decode, hls.qsv_hw_decode);
     }
     if let Some(health) = parsed.health {
         set_if_some(
@@ -247,6 +250,11 @@ pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
         "input_realtime",
         &mut settings.input_realtime,
     )?;
+    env_bool(
+        "IPTV_RS_QSV_HW_DECODE",
+        "qsv_hw_decode",
+        &mut settings.qsv_hw_decode,
+    )?;
     env_u64_env(
         "IPTV_RS_POLL_INTERVAL_MS",
         "poll_interval_ms",
@@ -332,6 +340,7 @@ fn apply_short_env_aliases(settings: &mut Settings) -> Result<()> {
     if let Some(value) = non_empty_env("TRANSCODE_MODE") {
         settings.transcode_mode = TranscodeMode::parse(&value)?;
     }
+    env_alias_bool("QSV_HW_DECODE", &mut settings.qsv_hw_decode)?;
     if let Some(value) = non_empty_env("FFMPEG_PATH") {
         settings.ffmpeg_path = value.trim().into();
     }
@@ -354,6 +363,13 @@ fn env_alias_f64(name: &str, target: &mut f64) -> Result<()> {
 fn env_alias_usize(name: &str, target: &mut usize) -> Result<()> {
     if let Some(value) = non_empty_env(name) {
         *target = parse_usize(&value, name)?;
+    }
+    Ok(())
+}
+
+fn env_alias_bool(name: &str, target: &mut bool) -> Result<()> {
+    if let Some(value) = non_empty_env(name) {
+        *target = parse_bool(&value, name)?;
     }
     Ok(())
 }
@@ -415,6 +431,7 @@ pub(super) fn apply_cli(settings: &mut Settings, overrides: CliOverrides) -> Res
     if let Some(value) = overrides.transcode_mode {
         settings.transcode_mode = value;
     }
+    set_if_some(&mut settings.qsv_hw_decode, overrides.qsv_hw_decode);
     if let Some(value) = overrides.ffmpeg_path {
         settings.ffmpeg_path = value;
     }

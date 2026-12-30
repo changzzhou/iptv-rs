@@ -391,6 +391,27 @@ async fn update_command_runs_full_quick_and_manual_modes_locally() {
     assert_eq!(high_record["video_codec"], "avc1.64001f");
     assert_eq!(high_record["audio_codec"], "mp4a.40.2");
     assert!(
+        full_output
+            .join("data")
+            .join("candidate-metadata.json")
+            .is_file(),
+        "update must persist candidate metadata for the relay catalog"
+    );
+    let catalog = Catalog::load(&full_output, None).expect("served catalog must load metadata");
+    let high_candidate = catalog
+        .channels()
+        .iter()
+        .flat_map(|channel| &channel.candidates)
+        .find(|candidate| candidate.url == high_url)
+        .expect("high candidate must be in the served catalog");
+    assert_eq!(
+        high_candidate.metadata.canonical_video_codec().as_deref(),
+        Some("h264")
+    );
+    assert_eq!(high_candidate.metadata.width, Some(1280));
+    assert_eq!(high_candidate.metadata.height, Some(720));
+    assert_eq!(high_candidate.metadata.fps, Some(25.0));
+    assert!(
         speed_records
             .iter()
             .all(|record| record["url"] != whitelist_url),
