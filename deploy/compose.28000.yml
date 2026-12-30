@@ -29,6 +29,8 @@ services:
       IPTV_RS_TRANSCODE_MODE: auto
       # 临时：打开 HTTP 访问日志（tower_http=debug），排查电视加载台标；查完可去掉
       RUST_LOG: "info,iptv_rs=info,tower_http=debug"
+      # 临时 A/B：跳过本地 /logo 改写，直接用 hls.m3u 里的 fanmingming https 台标
+      IPTV_RS_LOGO_LEGACY_EXTERNAL: "true"
     command:
       - serve
       - --output-dir
