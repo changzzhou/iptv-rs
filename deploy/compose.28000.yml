@@ -27,6 +27,8 @@ services:
       IPTV_RS_UPDATE_STARTUP: "false"
       # m7: 按频道自动 copy/normalize；normalize 走 QSV 硬解+硬编（10bit 等自动回退）
       IPTV_RS_TRANSCODE_MODE: auto
+      # 临时：打开 HTTP 访问日志（tower_http=debug），排查电视加载台标；查完可去掉
+      RUST_LOG: "info,iptv_rs=info,tower_http=debug"
     command:
       - serve
       - --output-dir
