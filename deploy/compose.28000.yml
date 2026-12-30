@@ -4,7 +4,7 @@
 # - 切换前已手工预跑一轮 update；IPTV_RS_UPDATE_STARTUP=false 避免启动立刻再跑一轮全量更新；调度器仍按 update_interval 运行
 services:
   iptv-rs:
-    image: iptv-rs:m7
+    image: iptv-rs:m8
     container_name: iptv-rs
     restart: always
     ports:
@@ -20,15 +20,15 @@ services:
       - /vol2/1000/docker/iptv-rs/runtime-prod:/runtime
     environment:
       TZ: Asia/Shanghai
-      PUBLIC_URL: http://192.168.2.25:28000
+      PUBLIC_URL: http://home.lan:28000
       IPTV_RS_RUNTIME_DIR: /runtime
       IPTV_RS_FFMPEG_PATH: /usr/bin/ffmpeg
       IPTV_RS_FFPROBE_PATH: /usr/bin/ffprobe
       IPTV_RS_UPDATE_STARTUP: "false"
       # m7: 按频道自动 copy/normalize；normalize 走 QSV 硬解+硬编（10bit 等自动回退）
       IPTV_RS_TRANSCODE_MODE: auto
-      # 临时：打开 HTTP 访问日志（tower_http=debug），排查电视加载台标；查完可去掉
-      RUST_LOG: "info,iptv_rs=info,tower_http=debug"
+      # 台标：手机 App 不加载本地 http logo，回到老 Python 的外网 fanmingming https 台标（CCTV-1→CCTV1 映射在 iptv-rs 里做）
+      IPTV_RS_LOGO_LEGACY_EXTERNAL: "true"
     command:
       - serve
       - --output-dir
@@ -38,7 +38,7 @@ services:
       - --listen
       - 0.0.0.0:28001
       - --public-url
-      - http://192.168.2.25:28000
+      - http://home.lan:28000
     healthcheck:
       test:
         - CMD-SHELL

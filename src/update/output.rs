@@ -410,17 +410,48 @@ fn logo_url(channel: &ChannelPlan, config: &UpdateConfig) -> String {
         }
     }
     if !config.logo_url.trim().is_empty() {
+        let name = if config.logo_legacy_external {
+            legacy_external_logo_name(&channel.primary)
+        } else {
+            channel.primary.clone()
+        };
+        let filename = format!("{}.{}", name, config.logo_type.trim_start_matches('.'));
         return format!(
-            "{}/{}.{}",
+            "{}/{}",
             config.logo_url.trim_end_matches('/'),
-            channel.primary,
-            config.logo_type.trim_start_matches('.')
+            percent_encode_logo_component(&filename)
         );
     }
     if let Some(logo) = channel.logo.as_deref().filter(|logo| !logo.is_empty()) {
         return logo.to_string();
     }
     String::new()
+}
+
+/// Old Python `/hls/m3u` rewritten the logo host to the fanmingming CDN, whose
+/// files drop the hyphen for CCTV/CETV channels (`CCTV-1` -> `CCTV1.png`).
+fn legacy_external_logo_name(primary: &str) -> String {
+    for prefix in ["CCTV-", "CETV-"] {
+        if let Some(rest) = primary.strip_prefix(prefix) {
+            let digits = rest.strip_suffix('+').unwrap_or(rest);
+            if !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit()) {
+                return format!("{}{}", prefix.trim_end_matches('-'), rest);
+            }
+        }
+    }
+    primary.to_string()
+}
+
+fn percent_encode_logo_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 fn escape_m3u_attribute(value: &str) -> String {
@@ -985,6 +1016,26 @@ mod tests {
             Some(IpFamily::Ipv4),
         );
         assert!(ipv4.starts_with("#EXTM3U"));
+    }
+
+    #[test]
+    fn legacy_external_logo_urls_match_fanmingming_cdn_naming() {
+        let (mut config, mut channel) = golden_channel();
+        config.logo_legacy_external = true;
+        config.logo_url = "https://live.fanmingming.cn/tv".to_string();
+        channel.primary = "CCTV-1".to_string();
+        let result_m3u = render_m3u(std::slice::from_ref(&channel), &config, false, None);
+        assert!(result_m3u.contains("tvg-logo=\"https://live.fanmingming.cn/tv/CCTV1.png\""));
+
+        channel.primary = "CCTV-5+".to_string();
+        let result_m3u = render_m3u(std::slice::from_ref(&channel), &config, false, None);
+        assert!(result_m3u.contains("tvg-logo=\"https://live.fanmingming.cn/tv/CCTV5%2B.png\""));
+
+        channel.primary = "浙江卫视".to_string();
+        let result_m3u = render_m3u(std::slice::from_ref(&channel), &config, false, None);
+        assert!(result_m3u.contains(
+            "tvg-logo=\"https://live.fanmingming.cn/tv/%E6%B5%99%E6%B1%9F%E5%8D%AB%E8%A7%86.png\""
+        ));
     }
 
     #[test]
