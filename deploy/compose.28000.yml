@@ -38,7 +38,7 @@ services:
       - --listen
       - 0.0.0.0:28001
       - --public-url
-      - http://home.lan:28000
+      - http://192.168.2.25:28000
     healthcheck:
       test:
         - CMD-SHELL
