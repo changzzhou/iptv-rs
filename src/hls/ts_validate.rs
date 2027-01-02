@@ -62,6 +62,10 @@ pub struct TsReport {
     pub has_pps: bool,
     pub first_video_is_idr: bool,
     pub has_idr: bool,
+    /// SPS was present before the first VCL slice (first IDR when valid).
+    pub sps_before_first_idr: bool,
+    /// PPS was present before the first VCL slice (first IDR when valid).
+    pub pps_before_first_idr: bool,
     pub sps: Option<SpsInfo>,
     pub audio: Option<AdtsInfo>,
     pub pts_start: Option<f64>,
@@ -453,6 +457,8 @@ pub fn validate_ts_bytes(bytes: &[u8], requirements: &TsRequirements) -> Result<
     report.has_pps = h264.has_pps;
     report.first_video_is_idr = h264.first_vcl_is_idr;
     report.has_idr = h264.has_idr;
+    report.sps_before_first_idr = h264.sps_before_first_idr;
+    report.pps_before_first_idr = h264.pps_before_first_idr;
     report.sps = h264.sps;
 
     if !audio_es.is_empty() {
@@ -511,11 +517,19 @@ fn check_requirements(report: &TsReport, requirements: &TsRequirements) -> Resul
             ),
         ));
     }
-    if requirements.require_sps_pps && (!report.has_sps || !report.has_pps) {
-        return Err(TsError::new(
-            "sps_pps_missing",
-            "H.264 SPS/PPS were not present in the segment",
-        ));
+    if requirements.require_sps_pps {
+        if !report.has_sps || !report.has_pps {
+            return Err(TsError::new(
+                "sps_pps_missing",
+                "H.264 SPS/PPS were not present in the segment",
+            ));
+        }
+        if !(report.sps_before_first_idr && report.pps_before_first_idr) {
+            return Err(TsError::new(
+                "sps_pps_after_idr",
+                "H.264 SPS/PPS must appear before the first IDR picture",
+            ));
+        }
     }
     if requirements.require_first_frame_idr && !(report.first_video_is_idr && report.has_idr) {
         return Err(TsError::new(
@@ -673,10 +687,10 @@ fn check_requirements(report: &TsReport, requirements: &TsRequirements) -> Resul
                 ),
             ));
         }
-    } else if requirements.require_audio_aac_lc && report.audio_pid.is_some() {
+    } else if requirements.require_audio_aac_lc {
         return Err(TsError::new(
             "audio_missing",
-            "PMT declares an audio stream but no ADTS audio was found",
+            "no AAC-LC audio stream was found in the segment",
         ));
     }
     Ok(())
@@ -791,6 +805,8 @@ struct H264Summary {
     has_pps: bool,
     first_vcl_is_idr: bool,
     has_idr: bool,
+    sps_before_first_idr: bool,
+    pps_before_first_idr: bool,
     sps: Option<SpsInfo>,
 }
 
@@ -819,11 +835,15 @@ fn parse_h264_annexb(es: &[u8]) -> H264Summary {
                 if !first_vcl_seen {
                     first_vcl_seen = true;
                     summary.first_vcl_is_idr = true;
+                    summary.sps_before_first_idr = summary.has_sps;
+                    summary.pps_before_first_idr = summary.has_pps;
                 }
             }
             1..=4 if !first_vcl_seen => {
                 first_vcl_seen = true;
                 summary.first_vcl_is_idr = false;
+                summary.sps_before_first_idr = summary.has_sps;
+                summary.pps_before_first_idr = summary.has_pps;
             }
             _ => {}
         }
@@ -1341,6 +1361,16 @@ impl SegmentProbe {
     pub fn check_copy(&self, fingerprint: &CopyFingerprint) -> Result<(), String> {
         if self.video_codec.as_deref() != Some("h264") {
             return Err(format!("video codec {:?} is not h264", self.video_codec));
+        }
+        // Copy output always re-encodes audio to AAC-LC; a video-only TS (or
+        // a non-AAC-LC track) must never be published.
+        if self.audio_codec.as_deref() != Some("aac") {
+            return Err(format!("audio codec {:?} is not aac", self.audio_codec));
+        }
+        if let Some(profile) = &self.audio_profile
+            && !profile.eq_ignore_ascii_case("LC")
+        {
+            return Err(format!("audio profile {profile:?} is not AAC-LC"));
         }
         if let Some(expected) = &fingerprint.video_profile
             && self.video_profile.as_deref() != Some(expected.as_str())

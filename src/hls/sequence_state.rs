@@ -146,6 +146,18 @@ impl SequenceStateStore {
         channel: &str,
         reservation_block: u64,
     ) -> Result<Self, StateError> {
+        Self::open_with_legacy(state_dir, channel, None, reservation_block)
+    }
+
+    /// Opens the state store for `channel`, optionally migrating the state
+    /// file of a previous mutable channel key when the immutable channel_id
+    /// state file does not exist yet (legacy deployment upgrade).
+    pub fn open_with_legacy(
+        state_dir: &Path,
+        channel: &str,
+        legacy_channel: Option<&str>,
+        reservation_block: u64,
+    ) -> Result<Self, StateError> {
         let channel_dir = state_dir.join("channels");
         fs::create_dir_all(&channel_dir)?;
         let path = channel_dir.join(format!("{channel}.json"));
@@ -167,7 +179,23 @@ impl SequenceStateStore {
                 }
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                SequenceState::fresh(channel, reservation_block)
+                let migrated = legacy_channel
+                    .filter(|legacy| *legacy != channel)
+                    .and_then(|legacy| {
+                        let legacy_path = channel_dir.join(format!("{legacy}.json"));
+                        let bytes = fs::read(&legacy_path).ok()?;
+                        SequenceState::from_json(&bytes, legacy).ok()
+                    })
+                    .map(|mut state| {
+                        state.channel = channel.to_string();
+                        state.sanitize(reservation_block);
+                        state.epoch = state.epoch.saturating_add(1);
+                        if let Ok(encoded) = serde_json::to_vec_pretty(&state) {
+                            let _ = atomic_write_fsync(&path, &encoded);
+                        }
+                        state
+                    });
+                migrated.unwrap_or_else(|| SequenceState::fresh(channel, reservation_block))
             }
             Err(error) => return Err(StateError::Io(error)),
         };

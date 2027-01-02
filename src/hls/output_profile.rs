@@ -247,6 +247,17 @@ impl CopyFingerprint {
         if codec != "h264" {
             return None;
         }
+        // Copy eligibility is conservative: 8-bit 4:2:0 only. Anything else
+        // (or unknown pixel format mismatch) falls back to normalize.
+        if metadata.bit_depth.is_some_and(|depth| depth != 8) {
+            return None;
+        }
+        if let Some(pix_fmt) = metadata.pix_fmt.as_deref() {
+            let lower = pix_fmt.to_ascii_lowercase();
+            if !lower.starts_with("yuv420p") || lower.contains("10") || lower.contains("12") {
+                return None;
+            }
+        }
         let (parsed_profile, parsed_level) = metadata
             .video_codec
             .as_deref()

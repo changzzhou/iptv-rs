@@ -32,6 +32,6 @@ pub use store::{
     load_secrets_for_generation, load_secrets_for_generation_with_override, pointer_path,
     read_generation_file, read_required_generation_file, relative_path, repair_mirrors,
     repair_mirrors_with_runtime_dir, resolve_secret_store_path, rollback_to_generation,
-    rollback_to_generation_with_runtime_dir, try_load_current, verify_generation,
-    write_file_atomic,
+    rollback_to_generation_with_runtime_dir, try_load_current, verify_file_bytes,
+    verify_generation, write_file_atomic,
 };

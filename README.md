@@ -76,7 +76,7 @@ cargo run --release -- serve --output-dir /path/to/output \
   --ambiguous-legacy-policy first   # 或 reject
 ```
 
-- `serve` 读取 `output/current.json` 指向的 generation 作为权威：`/m3u`、`/hls`、`/txt`、`/content`、`/hls/m3u`、`/ipv4*`、`/ipv6*` 与 `/api/generation`、`/api/candidates` 都来自 generation/当前 Catalog；只有不存在 `current.json` 的旧部署才回退读顶层镜像。顶层 `result.*`/`hls.*` 仍由 update 写为旧二进制兼容镜像。
+- `serve` 读取 `output/current.json` 指向的 generation 作为权威：`/m3u`、`/hls`、`/txt`、`/content`、`/hls/m3u`、`/data/*`、`/ipv4*`、`/ipv6*` 与 `/api/generation`、`/api/candidates` 都来自 generation/当前 Catalog；只有不存在 `current.json` 的旧部署才回退读顶层镜像。顶层 `result.*`/`hls.*` 仍由 update 写为旧二进制兼容镜像。每次兼容读取都会按 generation manifest 校验所读文件 checksum：发现损坏时丢弃缓存并回退上一个 committed generation，无可用回退时返回 503 失败关闭（不输出损坏内容）；`/api/generation`、`/api/candidates`、`/api/runtime` 会检测 generation pointer/标记变化并在响应前刷新 Catalog，外部 update 后无需等待 `/hls` 请求。EPG（`output/epg/epg.xml`、`epg.gz`、`status.json`）由 EPG 流水线独立生成，不进入不可变 generation；`/epg/epg.xml` 与 `/epg/epg.gz` 都读取当前 output EPG（generation 若镜像了 `epg/*` 则优先）。
 - `ambiguous_legacy_policy=first`（默认）延续首个映射，并在日志、`/api/runtime`、`/api/candidates` 与 `/hls/<legacy>.m3u8` 响应头（`X-Iptv-Ambiguous`、`X-Iptv-Canonical-Channel-Id`）标出歧义；`reject` 对歧义 legacy URL 返回 **410 Gone**（`error_code=ambiguous_legacy_id`，带 canonical 迁移路径列表），不会误播或返回无关 404。
 - 秘密边界：原始上游 URL 与 headers 只保存在受限 secret store（`candidate-secrets.v1.json`，0600，建议只读挂载给 serve），不进入 generation、`candidate-pool.v1.json`、`candidate-metadata.json`、identity registry、日志、`/api/runtime`、`/api/candidates`、错误消息或 `recent_switches`。`ActiveSourceSnapshot` 只暴露 `url_display`（去 userinfo/query/fragment）与 `url_hash`（`sha256:`），兼容字段 `url` 也始终是脱敏展示值。顶层 legacy `result.txt`/`result.m3u` 作为 IPTV 产品输出由 update 在镜像阶段从 generation 占位符展开，可含必要的原始 URL；新服务的 `/m3u` 等路由从 generation 读取并在内存中展开占位符，不把顶层镜像当权威。
 - 候选元数据：`CandidateRecord`/`SourceMetadata` 可选携带 `video_profile`、`video_level`、`pix_fmt`、`bit_depth`、`b_frames`、`gop_frames`、`video_bitrate_kbps`、`audio_bitrate_kbps`、`audio_sample_rate`、`audio_channels`（update 在 ffprobe/HLS `CODECS`/`BANDWIDTH` 可得时填充）；缺失时 `auto` 保守走 normalize，运行时首片 TS 校验仍是最终权威。
@@ -227,7 +227,7 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 | `GET /content` | 兼容内联结果（从 generation 读取） |
 | `GET /data/candidate-pool.v1.json`、`GET /data/candidate-metadata.json` | 从 committed generation 读取公开候选池/元数据（无原始 URL/headers）；无 pointer 时回退顶层镜像 |
 | `GET /logo/<filename>` | 从 `logo_dir`（默认 `config/logo`）读取 `png/jpg/jpeg/svg/webp/gif`；缺失 404，清洗后非法/路径穿越/符号链接越界 400 |
-| `GET /epg/epg.xml`、`GET /epg/epg.gz` | 返回 EPG 输出（gz 不二次编码） |
+| `GET /epg/epg.xml`、`GET /epg/epg.gz` | 返回 EPG 输出（gz 不二次编码）；EPG 由 EPG 流水线写在 `output-dir/epg/`（不在 generation 快照内），两个端点都读取当前 output EPG（若 generation 镜像了 `epg/*` 则优先读校验后的 generation 副本） |
 | `GET /log/result`、`/log/speed-test`、`/log/statistic`、`/log/unmatch` | 默认 `text/plain`；`?format=json` / `jsonl` / `ndjson` 返回 `application/x-ndjson`；有内容 200，否则按 `run_state` 返回 404/202/503/409 |
 | `GET /stat` | 返回空 `<rtmp/>` XML |
 | `POST /on_done` | 兼容空 200 |
@@ -243,17 +243,17 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 | 歧义 legacy id | `first`（默认）：路由到首个映射并标头/日志/API；`reject`：**410 Gone** + 迁移提示，不误播 |
 | 其它 | 404 JSON |
 
-静态文件响应时，会把文件内的 `http://home.lan:28000` 重写为 `--public-url`/`PUBLIC_URL`（用于 28001 并行验证）。
+静态文件响应时，会把文件内的 `http://home.lan:28000` 重写为 `--public-url`/`PUBLIC_URL`（用于 28001 并行验证）。CORS 允许任意来源，并通过 `Access-Control-Expose-Headers` 暴露 `Retry-After`、`Content-Length`、`Content-Range`、`Accept-Ranges`、`Content-Type` 与 `X-Iptv-Ambiguous`/`X-Iptv-Canonical-Channel-Id`，供 H5 验证页等跨源客户端读取 503 重试提示与歧义标记。
 
 ## 频道 actor 与中转行为
 
-- 每频道一个 actor mailbox；HTTP handler 不直接启动/杀死 ffmpeg。
+- 每频道一个 actor mailbox；HTTP handler 不直接启动/杀死 ffmpeg。actor 复用、序列状态文件（`<runtime>/state/channels/<actor_id>.json`）和分片 URI 前缀使用不可变 actor 身份：有 canonical `channel_id` 时用它，否则用旧 channel key；换分类/改名只原地热更新同一 actor，序列不重置、旧候选在 session 内继续可达。
 - 状态：`Idle → Starting → Buffering → Playing → Switching → Stopping`，失败且无可用源时为 `FailedIdle`。
 - 每 active 源一个 ffmpeg 子进程，使用独立 attempt 目录与 `segment` muxer 输出目标分片；通过 ffmpeg 的 live m3u8 manifest 发现**已关闭的完整分片**。输入带 `-rw_timeout`/`-probesize`/`-analyzeduration`，首片超时由 actor watchdog 兜底。
 - 分片必须先通过轻量 MPEG-TS 校验（188 字节对齐、sync、连续计数器、PAT/PMT、首个 H.264 帧为 IDR、SPS/PPS 在首个 IDR 前、PTS 连续且分片时长在范围内、音频为 AAC-LC），首片/切源首片再做 ffprobe + 全解码 smoke 深检；之后才以原子 rename 移入 `<runtime>/hls/<channel_key>/segments/`（文件名从 0 递增）。校验失败的 TS 不会进入 playlist。
 - 输出指纹在 session 级固定：
   - `normalize` 默认 1280x720 / 25fps / H.264 Main@3.1 / yuv420p / 无 B 帧 / `b:v=3200k maxrate=4000k bufsize=8000k`，AAC-LC 48kHz/2ch/128k；显式 `normalize_height=1080` 覆盖为 1920x1080 / Main@4.0 / 5000k/6000k/12000k，`normalize_fps` 支持 `25`、`30000/1001` 或 `auto`。
-  - `copy`：`-c:v copy -bsf:v dump_extra`，音频统一重编码为 AAC-LC 48kHz/2ch/128k。`auto` 需要至少 `copy_min_verified_candidates=2` 个元数据一致且经实际首片校验同指纹的 H.264 候选，否则整场 normalize；显式 `transcode_mode=copy` 的单候选会在快照标记 `copy_no_failover_override=true`。
+  - `copy`：`-c:v copy -bsf:v dump_extra`，音频统一重编码为 AAC-LC 48kHz/2ch/128k；视频仅允许 H.264 8-bit 4:2:0，缺少/非 AAC-LC 音频的 video-only TS 一律拒绝发布。`auto` 先按 metadata 预筛，再对候选首片做实际 HTTP 抓取 + TS/ffprobe 校验：至少 `copy_min_verified_candidates=2` 个候选实测为同参数集指纹才进入 copy，否则整场 normalize；显式 `transcode_mode=copy` 是 operator override，但只有实测验证到 ≥2 个同指纹候选时 `copy_no_failover_override` 才为 false（单候选或无法验证 2 个时为 true，快照同时暴露 `copy_verified_candidates` 计数）。
   - 一次可见 session 内绝不混用 copy/normalize；首次对外发布前 copy 校验失败可回退 normalize，发布后 copy 候选指纹不一致只会切同指纹候选，全部失效即结束 session 等 idle 重开。
   - 去掉每分片 `-reset_timestamps 1`：同一 producer 内 PTS 连续；切换、QSV→CPU 重建、idle/FailedIdle 恢复的首片写恰好一次 `#EXT-X-DISCONTINUITY`。QSV→CPU 只允许逻辑输出指纹一致并重新校验，实际不一致直接结束 session。
 - 回退：QSV 编码 smoke 失败用 `libx264`；QSV 硬解失败时 CPU 解码 + QSV 编码，仍失败再回退 libx264（保持同一逻辑指纹并重新校验）。
@@ -279,7 +279,7 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 - 分片窗口淘汰后仍保留 `segment_retention_seconds=30`；失败/切换期间保留 `failed_session_retention_seconds=60`，避免 retention 边界 404；切换期间旧窗口继续可读。
 - HTTP：playlist 返回 `application/vnd.apple.mpegurl; charset=utf-8`、`Cache-Control: no-cache, max-age=0, must-revalidate`、`Pragma: no-cache` 和显式 `Content-Length`；segment 返回 `video/mp2t`、`Cache-Control: public, max-age=60, immutable`、`Accept-Ranges: bytes`，支持 HEAD、Range/206/416；容量耗尽、无可用源或等待超时返回 503 + `Retry-After: 2` + `Cache-Control: no-store`。首次 playlist 请求最多等待 `playlist_wait_seconds=1.5`，不阻塞 30s。
 - 脱敏：统一由 `src/secrets`（`display_url`/`url_hash`/`redact_json`/`redact_text`）提供单一真源；`/api/runtime`、`/api/candidates`、`recent_switches`、错误响应、日志、`check-config --probe`/`dump-ids` 输出中的 URL 一律去掉 userinfo/query/fragment，header 值不输出。`ActiveSourceSnapshot` 以 `url_display` + `url_hash`（`sha256:`）为准，兼容字段 `url` 也只承载脱敏展示值。原始候选 URL/headers 来自受限 secret store（`candidate-secrets.v1.json`，0600），只在内存中供 producer/actor 使用。
-- 运行快照新增 `last_error_class`、`reconnect_attempt`、`next_retry_at`/`next_retry_in_seconds`、`startup_started_at`/`startup_ready_ms`/`ready_at`、`grace_remaining_ms`、`output_fingerprint`、`copy_no_failover_override`、`segments_published_total`/`segments_dropped_total`/`segments_rejected_total`、`producer_restarts_total`、`reconnect_total`、`failed_idle_total`、`recovered_total`、`sequence_persist_fail_total`、`sequence_regression_total` 与 HTTP 请求/503/Range/404 计数；原有字段保持兼容。
+- 运行快照新增 `last_error_class`、`reconnect_attempt`、`next_retry_at`/`next_retry_in_seconds`、`startup_started_at`/`startup_ready_ms`/`ready_at`、`grace_remaining_ms`、`output_fingerprint`、`copy_no_failover_override`、`copy_verified_candidates`、`segments_published_total`/`segments_dropped_total`/`segments_rejected_total`、`producer_restarts_total`、`reconnect_total`、`failed_idle_total`、`recovered_total`、`sequence_persist_fail_total`、`sequence_regression_total` 与 HTTP 请求/503/Range/404 计数；原有字段保持兼容。
 
 ## 配置项
 

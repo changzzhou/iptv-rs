@@ -214,6 +214,14 @@ pub fn verify_generation(output_dir: &Path, run_id: &str) -> Result<LoadedGenera
     })
 }
 
+/// Verifies raw bytes against the manifest checksum recorded for `relative`
+/// inside `loaded`.
+pub fn verify_file_bytes(loaded: &LoadedGeneration, relative: &str, bytes: &[u8]) -> bool {
+    loaded.manifest.files.get(relative).is_some_and(|expected| {
+        expected.size == bytes.len() as u64 && expected.sha256 == sha256_hex(bytes)
+    })
+}
+
 /// Loads the committed generation referenced by `output/current.json`.
 ///
 /// Returns `Ok(None)` when no pointer exists (legacy deployments/tests that
@@ -531,8 +539,8 @@ pub fn commit_generation(
 /// Forced rollback transaction.
 ///
 /// Validates the target generation and its secrets, stages and fsyncs the
-/// expanded top-level mirrors, atomically replaces the mirrors, writes
-/// `catalog.reload`, switches the pointer and runs a post-commit self-check.
+/// expanded top-level mirrors, atomically replaces the mirrors, switches the
+/// pointer, then writes `catalog.reload` and runs a post-commit self-check.
 /// On failure the previous pointer and top-level mirrors are restored. It is
 /// impossible to move the pointer without re-mirroring.
 pub fn rollback_to_generation(output_dir: &Path, target_run_id: &str) -> Result<RollbackOutcome> {
@@ -659,9 +667,6 @@ fn run_forced_mirror_transaction(
         }
         remove_stale_family_dirs(output_dir, &target.manifest)?;
 
-        // Write the reload marker before moving the pointer.
-        write_reload_marker_sync(output_dir, &target.manifest.run_id)?;
-
         // Switch the pointer (never without re-mirroring first).
         let pointer_changed = match previous_pointer {
             Some(previous)
@@ -691,6 +696,11 @@ fn run_forced_mirror_transaction(
                 true
             }
         };
+
+        // Publish the reload marker only after the pointer switch: a
+        // concurrent reader can then never consume the new marker while still
+        // reading the old pointer.
+        write_reload_marker_sync(output_dir, &target.manifest.run_id)?;
 
         // Post-commit self-check.
         verify_mirrors(output_dir, &expected)?;

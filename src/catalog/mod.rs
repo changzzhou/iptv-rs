@@ -444,8 +444,16 @@ fn load_catalog_from_generation(
         .candidate_pool
         .as_deref()
         .unwrap_or("data/candidate-pool.v1.json");
-    let pool_bytes = crate::generation::read_required_generation_file(&loaded.dir, pool_path)
-        .with_context(|| format!("failed to read candidate pool {pool_path}"))?;
+    let pool_bytes = match crate::generation::read_generation_file(&loaded.dir, pool_path)? {
+        Some(bytes) => bytes,
+        None => {
+            // Some legacy-style/hand-written generations only carry
+            // result.txt/hls.txt (no candidate-pool artifact). Parse those
+            // files from the generation directory itself — never from the
+            // top-level mirror — so the catalog still follows current.json.
+            return load_legacy_generation_catalog(output_dir, loaded, options);
+        }
+    };
     let pool: CandidatePool = serde_json::from_slice(&pool_bytes)
         .with_context(|| format!("invalid candidate pool {pool_path}"))?;
     if pool.schema != crate::domain::source::CANDIDATE_POOL_SCHEMA {
@@ -579,6 +587,89 @@ fn load_catalog_from_generation(
             }
         }
     }
+    attach_identity_registry(&mut catalog, output_dir);
+    Ok(catalog)
+}
+
+/// Loads a committed generation that predates the candidate-pool artifact by
+/// parsing `result.txt`/`hls.txt` from the generation directory. If `hls.txt`
+/// is absent, candidate ids are derived from the result URLs so the generation
+/// is still visible through the catalog/API instead of failing the whole
+/// reload or falling back to a top-level mirror.
+fn load_legacy_generation_catalog(
+    output_dir: &Path,
+    loaded: crate::generation::LoadedGeneration,
+    options: CatalogLoadOptions,
+) -> Result<Catalog> {
+    let dir = &loaded.dir;
+    let result_path = dir.join("result.txt");
+    let result_groups = if result_path.is_file() {
+        parse_result_txt(&result_path)?
+    } else {
+        Vec::new()
+    };
+    let hls_path = dir.join("hls.txt");
+    let hls_groups = if hls_path.is_file() {
+        parse_hls_txt(&hls_path)?
+    } else {
+        Vec::new()
+    };
+    let m3u_path = dir.join("result.m3u");
+    let result_headers = if m3u_path.is_file() {
+        parse_result_m3u_headers(&m3u_path)?
+    } else {
+        HashMap::new()
+    };
+    let metadata = load_candidate_metadata(&dir.join("data").join("candidate-metadata.json"));
+    let mut catalog = if hls_groups.is_empty() {
+        // Derive stable_result_id from the result URLs when no hls.txt ids are
+        // available.
+        let mut channels: Vec<ChannelDefinition> = Vec::new();
+        for group in result_groups {
+            let mut candidates: Vec<CandidateSource> = Vec::new();
+            for raw_url in group.urls {
+                let playback_url = strip_extra_info(&raw_url).to_string();
+                let header_variants = result_headers
+                    .get(&playback_url)
+                    .cloned()
+                    .unwrap_or_default();
+                let headers = header_variants.into_iter().next().unwrap_or_default();
+                let id = stable_result_id(
+                    &playback_url,
+                    headers
+                        .iter()
+                        .map(|(key, value)| (key.clone(), Some(value.clone()))),
+                );
+                if candidates.iter().all(|candidate| candidate.id != id) {
+                    candidates.push(CandidateSource {
+                        id: id.clone(),
+                        url: playback_url,
+                        headers,
+                        origin: SourceOrigin::Hls,
+                        metadata: metadata.get(&id).cloned().unwrap_or_default(),
+                    });
+                }
+            }
+            if !candidates.is_empty() {
+                channels.push(ChannelDefinition {
+                    key: ChannelKey::from_names(&group.category, &group.name),
+                    name: group.name,
+                    category: group.category,
+                    candidates,
+                });
+            }
+        }
+        Catalog::from_channels(channels)
+    } else {
+        zip_groups(result_groups, hls_groups, &result_headers, &metadata)
+    };
+    catalog.ambiguous_policy = options.ambiguous_legacy_policy;
+    catalog.loaded_generation = Some(LoadedGenerationInfo {
+        run_id: loaded.manifest.run_id.clone(),
+        sequence: loaded.manifest.sequence,
+        manifest_checksum: loaded.manifest.checksum.clone(),
+        fallback_from: loaded.fallback_from.clone(),
+    });
     attach_identity_registry(&mut catalog, output_dir);
     Ok(catalog)
 }

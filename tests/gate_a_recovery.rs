@@ -467,8 +467,10 @@ async fn copy_session_never_mixes_profile_on_actual_fingerprint_mismatch() {
     std::fs::create_dir_all(&primary_dir).expect("primary dir");
     std::fs::create_dir_all(&backup_dir).expect("backup dir");
     let primary_segments = generate_source_segments(&primary_dir, "h264");
-    // Deliberately different resolution despite metadata claiming 160x90.
-    let backup_segments = generate_source_segments_with(&backup_dir, "h264", "320x180", 20, 4);
+    // Both candidates match during startup copy verification; after the first
+    // playlist is visible the backup fixture is swapped to a different
+    // resolution so the runtime failover observes a real fingerprint mismatch.
+    let backup_segments = generate_source_segments(&backup_dir, "h264");
     let (fake_primary, primary, _unused) = spawn_fake_hls(primary_segments, 4).await;
     let (fake_backup, backup, _unused2) = spawn_fake_hls(backup_segments, 4).await;
 
@@ -524,7 +526,12 @@ async fn copy_session_never_mixes_profile_on_actual_fingerprint_mismatch() {
         false
     );
 
-    // Stall the primary so the session switches to the mismatched backup.
+    // Swap the backup fixture to a different resolution after the copy group
+    // has been verified and the session is visible.
+    let swapped = generate_source_segments_with(&backup_dir, "h264", "320x180", 20, 4);
+    assert!(swapped.len() >= 6);
+
+    // Stall the primary so the session switches to the now-mismatched backup.
     primary.stall();
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut saw_normalize_while_visible = false;

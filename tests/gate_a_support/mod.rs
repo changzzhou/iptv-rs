@@ -38,6 +38,9 @@ pub struct FakeSource {
     pub stalled: Arc<AtomicBool>,
     pub frozen_at: Arc<AtomicUsize>,
     pub fail_http: Arc<AtomicBool>,
+    /// Optional forced HTTP status (0 = disabled). Used to simulate a
+    /// permanent 404 after a healthy playback session.
+    pub fail_status: Arc<AtomicUsize>,
     pub playlist_window: usize,
     pub request_counter: Arc<AtomicUsize>,
 }
@@ -51,6 +54,7 @@ impl FakeSource {
             stalled: Arc::new(AtomicBool::new(false)),
             frozen_at: Arc::new(AtomicUsize::new(0)),
             fail_http: Arc::new(AtomicBool::new(false)),
+            fail_status: Arc::new(AtomicUsize::new(0)),
             playlist_window,
             request_counter: Arc::new(AtomicUsize::new(0)),
         }
@@ -77,6 +81,24 @@ impl FakeSource {
 
     pub fn set_fail_http(&self, fail: bool) {
         self.fail_http.store(fail, Ordering::SeqCst);
+    }
+
+    /// Forces every playlist/segment response to the given HTTP status.
+    pub fn set_fail_status(&self, status: Option<u16>) {
+        self.fail_status
+            .store(status.unwrap_or(0) as usize, Ordering::SeqCst);
+    }
+
+    fn forced_failure(&self) -> Option<Response> {
+        let status = self.fail_status.load(Ordering::SeqCst);
+        if status == 0 {
+            return None;
+        }
+        let status = u16::try_from(status)
+            .ok()
+            .and_then(|code| StatusCode::from_u16(code).ok())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        Some(status.into_response())
     }
 
     pub fn requests(&self) -> usize {
@@ -151,6 +173,9 @@ async fn fake_playlist(
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     source.request_counter.fetch_add(1, Ordering::SeqCst);
+    if let Some(response) = source.forced_failure() {
+        return response;
+    }
     if source.fail_http.load(Ordering::SeqCst) {
         let mut response = Response::new(Body::from("upstream unavailable"));
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
@@ -188,6 +213,9 @@ async fn fake_segment(
         "backup" => state.backup,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
+    if let Some(response) = source.forced_failure() {
+        return response;
+    }
     if source.fail_http.load(Ordering::SeqCst) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }

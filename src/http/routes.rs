@@ -237,44 +237,98 @@ pub async fn serve_candidate_metadata(State(state): State<AppState>) -> Response
     .await
 }
 
-/// Handles `GET /epg/epg.xml`.
-pub async fn serve_epg_xml(State(state): State<AppState>) -> Response {
-    serve_compat_file(
-        &state,
-        "epg/epg.xml",
-        "text/xml; charset=utf-8",
-        Some("epg.xml"),
-    )
-    .await
-}
-
-/// Handles `GET /epg/epg.gz` without decoding the gzip payload.
-pub async fn serve_epg_gz(State(state): State<AppState>) -> Response {
+/// Reads an EPG output artifact.
+///
+/// EPG is produced by the EPG pipeline directly under `<output-dir>/epg/`
+/// (outside the immutable generation), which is also what `/epg/epg.gz` and
+/// `/api/epg/status` read. If a committed generation mirrors `epg/<file>` the
+/// verified generation copy is preferred; otherwise the current output EPG is
+/// read directly so `/epg/epg.xml` and `/epg/epg.gz` stay consistent even when
+/// a generation pointer exists.
+async fn read_epg_output(state: &AppState, filename: &str) -> Result<Vec<u8>, Response> {
+    let relative = format!("epg/{filename}");
+    if let Ok(Some(loaded)) = state.registry.current_generation()
+        && loaded
+            .manifest
+            .mirror
+            .iter()
+            .any(|spec| spec.path == relative)
+    {
+        match state.registry.read_compat_artifact(&relative) {
+            Ok(Some(bytes)) => return epg_non_empty(bytes),
+            Ok(None) => {}
+            Err(CompatArtifactError::NotInGeneration) => {}
+            Err(CompatArtifactError::Failed(message)) => {
+                return Err(service_unavailable(
+                    state,
+                    "epg_unavailable",
+                    redact_text(&message),
+                    json!({ "file": relative }),
+                ));
+            }
+        }
+    }
     let path = state
         .registry
         .settings()
         .output_dir
         .join("epg")
-        .join("epg.gz");
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(bytes) if !bytes.is_empty() => bytes,
-        Ok(_) => {
-            return json_error(StatusCode::NOT_FOUND, "epg_empty", "EPG output is empty");
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "epg_not_found",
-                "EPG output is not available yet",
-            );
-        }
-        Err(error) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "epg_read_failed",
-                format!("cannot read EPG output: {error}"),
-            );
-        }
+        .join(filename);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => epg_non_empty(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(json_error(
+            StatusCode::NOT_FOUND,
+            "epg_not_found",
+            "EPG output is not available yet",
+        )),
+        Err(error) => Err(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "epg_read_failed",
+            format!("cannot read EPG output: {error}"),
+        )),
+    }
+}
+
+fn epg_non_empty(bytes: Vec<u8>) -> Result<Vec<u8>, Response> {
+    if bytes.is_empty() {
+        Err(json_error(
+            StatusCode::NOT_FOUND,
+            "epg_empty",
+            "EPG output is empty",
+        ))
+    } else {
+        Ok(bytes)
+    }
+}
+
+/// Handles `GET /epg/epg.xml`.
+pub async fn serve_epg_xml(State(state): State<AppState>) -> Response {
+    let bytes = match read_epg_output(&state, "epg.xml").await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let content = String::from_utf8_lossy(&bytes);
+    let rewritten = rewrite_public_url(&content, state.registry.settings().public_url.as_deref());
+    let mut response = Response::new(Body::from(rewritten));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/xml; charset=utf-8"),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=epg.xml"),
+    );
+    response
+}
+
+/// Handles `GET /epg/epg.gz` without decoding the gzip payload.
+pub async fn serve_epg_gz(State(state): State<AppState>) -> Response {
+    let bytes = match read_epg_output(&state, "epg.gz").await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
     };
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = StatusCode::OK;
@@ -530,7 +584,7 @@ pub async fn serve_hls_nested_file(
     handle.touch();
     let Some(entry) = state
         .registry
-        .segment(&segment_name(handle.key(), sequence))
+        .segment(&segment_name(&handle.actor_key(), sequence))
     else {
         handle.record_segment_request(404, false);
         return json_error(
@@ -545,6 +599,23 @@ pub async fn serve_hls_nested_file(
 async fn reload_catalog_if_needed(state: &AppState) {
     if let Err(error) = state.registry.reload_if_changed().await {
         tracing::warn!(%error, "failed to reload channel catalog from output files");
+    }
+}
+
+/// Ensures API handlers never mix a fresh generation pointer with a stale
+/// catalog: reloads on marker or pointer change, and fails closed with 503
+/// when the committed generation is invalid and cannot be recovered.
+async fn ensure_catalog_fresh(state: &AppState) -> Option<Response> {
+    match state.registry.reload_if_changed().await {
+        Ok(_) => None,
+        Err(error) => Some(service_unavailable(
+            state,
+            "generation_unavailable",
+            redact_text(&format!(
+                "failed to refresh catalog from committed generation: {error:#}"
+            )),
+            json!({}),
+        )),
     }
 }
 
@@ -1054,6 +1125,9 @@ pub async fn api_runtime(
             "runtime API is restricted to loopback clients",
         );
     }
+    if let Some(response) = ensure_catalog_fresh(&state).await {
+        return response;
+    }
     Json(build_runtime_json(&state)).into_response()
 }
 
@@ -1216,6 +1290,9 @@ pub async fn api_generation(
             "runtime API is restricted to loopback clients",
         );
     }
+    if let Some(response) = ensure_catalog_fresh(&state).await {
+        return response;
+    }
     match state.registry.current_generation() {
         Ok(Some(loaded)) => {
             let manifest = &loaded.manifest;
@@ -1268,6 +1345,9 @@ pub async fn api_candidates(
             "loopback_only",
             "runtime API is restricted to loopback clients",
         );
+    }
+    if let Some(response) = ensure_catalog_fresh(&state).await {
+        return response;
     }
     let catalog = state.registry.catalog();
     let public_base = state

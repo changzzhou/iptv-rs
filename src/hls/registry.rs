@@ -29,16 +29,26 @@ pub struct ResolvedChannel {
     pub affected_channel_ids: Vec<String>,
 }
 
+#[derive(Clone)]
 struct RetainedActor {
     key: ChannelKey,
+    actor_id: String,
     identifiers: Vec<String>,
     handle: Arc<ChannelHandle>,
 }
 
 struct RuntimeCatalog {
     catalog: Arc<Catalog>,
+    /// Display/catalog key -> actor. Re-keyed when a channel is renamed or
+    /// recategorized; the underlying actor and its sequence state are keyed by
+    /// the immutable actor id.
     channels: HashMap<ChannelKey, Arc<ChannelHandle>>,
     channel_order: Vec<ChannelKey>,
+    /// Display key -> immutable actor id (canonical channel_id when known).
+    actor_ids: HashMap<ChannelKey, String>,
+    /// Immutable actor id -> handle (used for segment/state lookups and
+    /// actor reuse across catalog key changes).
+    actors: HashMap<String, Arc<ChannelHandle>>,
     /// Handles kept alive after their channel was removed while playing.
     retained: Vec<RetainedActor>,
 }
@@ -197,7 +207,9 @@ impl Registry {
             }
         }
         if let Some(retained) = runtime.retained.iter().find(|retained| {
-            retained.identifiers.iter().any(|id| id == identifier)
+            (retained.identifiers.iter().any(|id| id == identifier)
+                || retained.key.as_str() == identifier
+                || retained.actor_id == identifier)
                 && retained_handle_is_reachable(&retained.handle)
         }) {
             return Some(ResolvedChannel {
@@ -212,20 +224,26 @@ impl Registry {
         None
     }
 
-    /// Returns a channel actor by canonical key.
+    /// Returns a channel actor by canonical/display key, immutable actor id
+    /// (segment key), or retained actor key.
     pub fn channel(&self, key: &ChannelKey) -> Option<Arc<ChannelHandle>> {
         let runtime = self
             .inner
             .runtime
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        runtime.channels.get(key).cloned().or_else(|| {
-            runtime
-                .retained
-                .iter()
-                .find(|retained| &retained.key == key)
-                .map(|retained| retained.handle.clone())
-        })
+        runtime
+            .channels
+            .get(key)
+            .cloned()
+            .or_else(|| runtime.actors.get(key.as_str()).cloned())
+            .or_else(|| {
+                runtime
+                    .retained
+                    .iter()
+                    .find(|retained| &retained.key == key || retained.actor_id == key.as_str())
+                    .map(|retained| retained.handle.clone())
+            })
     }
 
     /// Looks up a published segment by its public filename stem.
@@ -239,7 +257,7 @@ impl Registry {
         let sequence = snapshot.latest_published_segment?;
         self.inner
             .segments
-            .get(&segment_name(handle.key(), sequence))
+            .get(&segment_name(&handle.actor_key(), sequence))
     }
 
     /// Returns runtime snapshots in catalog order (plus channels that were
@@ -332,6 +350,20 @@ impl Registry {
         Ok(loaded)
     }
 
+    /// Drops the cached generation view so the next access re-verifies the
+    /// committed generation (and falls back to the previous committed
+    /// generation or fails closed when it is corrupt).
+    fn invalidate_generation_cache(&self) {
+        let mut cache = self
+            .inner
+            .generation_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.initialized = false;
+        cache.pointer_bytes = None;
+        cache.loaded = None;
+    }
+
     /// Returns true when `relative` is available as a compatibility artifact.
     ///
     /// With a committed generation only the files listed in its manifest are
@@ -354,56 +386,95 @@ impl Registry {
     /// `{{secret:...}}` placeholders in memory when the manifest marks the
     /// file as secret-bearing) or, only when no generation pointer exists,
     /// from the legacy top-level mirror.
+    ///
+    /// The cached generation view is verified against the manifest checksum
+    /// for every served file. A corrupt or missing file invalidates the cache
+    /// and re-resolves `current.json` (falling back to the previous committed
+    /// generation); if no valid generation remains the read fails closed
+    /// instead of serving corrupt bytes.
     pub fn read_compat_artifact(
         &self,
         relative: &str,
     ) -> Result<Option<Vec<u8>>, CompatArtifactError> {
         let relative = relative.trim_start_matches('/');
-        let loaded = match self.current_generation() {
-            Ok(loaded) => loaded,
-            Err(error) => return Err(CompatArtifactError::Failed(format!("{error:#}"))),
-        };
-        let Some(loaded) = loaded else {
-            let path = self.inner.settings.output_dir.join(relative);
-            return match std::fs::read(&path) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(CompatArtifactError::Failed(format!(
-                    "cannot read {relative}: {error}"
-                ))),
+        for attempt in 0..2 {
+            let loaded = match self.current_generation() {
+                Ok(loaded) => loaded,
+                Err(error) => return Err(CompatArtifactError::Failed(format!("{error:#}"))),
             };
-        };
-        let Some(spec) = loaded
-            .manifest
-            .mirror
-            .iter()
-            .find(|spec| spec.path == relative)
-        else {
-            return Err(CompatArtifactError::NotInGeneration);
-        };
-        let path = loaded.dir.join(relative);
-        let bytes = std::fs::read(&path).map_err(|error| {
-            CompatArtifactError::Failed(format!(
-                "generation {} is missing {relative}: {error}",
-                loaded.manifest.run_id
-            ))
-        })?;
-        if !spec.expand_secrets {
-            return Ok(Some(bytes));
+            let Some(loaded) = loaded else {
+                let path = self.inner.settings.output_dir.join(relative);
+                return match std::fs::read(&path) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(CompatArtifactError::Failed(format!(
+                        "cannot read {relative}: {error}"
+                    ))),
+                };
+            };
+            let Some(spec) = loaded
+                .manifest
+                .mirror
+                .iter()
+                .find(|spec| spec.path == relative)
+            else {
+                return Err(CompatArtifactError::NotInGeneration);
+            };
+            let path = loaded.dir.join(relative);
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    if attempt == 0 {
+                        warn!(
+                            run_id = %loaded.manifest.run_id,
+                            file = relative,
+                            %error,
+                            "generation file is unreadable; re-validating committed generation"
+                        );
+                        self.invalidate_generation_cache();
+                        continue;
+                    }
+                    return Err(CompatArtifactError::Failed(format!(
+                        "generation {} is missing {relative}: {error}",
+                        loaded.manifest.run_id
+                    )));
+                }
+            };
+            if !generation::verify_file_bytes(&loaded, relative, &bytes) {
+                if attempt == 0 {
+                    warn!(
+                        run_id = %loaded.manifest.run_id,
+                        file = relative,
+                        "generation file failed checksum validation; falling back to previous committed generation"
+                    );
+                    self.invalidate_generation_cache();
+                    continue;
+                }
+                return Err(CompatArtifactError::Failed(format!(
+                    "generation file {relative} failed checksum validation"
+                )));
+            }
+            if !spec.expand_secrets {
+                return Ok(Some(bytes));
+            }
+            let text = String::from_utf8(bytes).map_err(|_| {
+                CompatArtifactError::Failed(format!("{relative} is not valid UTF-8"))
+            })?;
+            let secret_override = self.inner.settings.secret_store_path.as_deref();
+            let secrets = generation::load_secrets_for_generation_with_override(
+                &self.inner.settings.output_dir,
+                &loaded,
+                secret_override,
+            )
+            .map_err(|error| CompatArtifactError::Failed(format!("{error:#}")))?;
+            let expanded = secrets.expand_placeholders(&text).map_err(|error| {
+                CompatArtifactError::Failed(format!("failed to expand {relative}: {error:#}"))
+            })?;
+            return Ok(Some(expanded.into_bytes()));
         }
-        let text = String::from_utf8(bytes)
-            .map_err(|_| CompatArtifactError::Failed(format!("{relative} is not valid UTF-8")))?;
-        let secret_override = self.inner.settings.secret_store_path.as_deref();
-        let secrets = generation::load_secrets_for_generation_with_override(
-            &self.inner.settings.output_dir,
-            &loaded,
-            secret_override,
-        )
-        .map_err(|error| CompatArtifactError::Failed(format!("{error:#}")))?;
-        let expanded = secrets.expand_placeholders(&text).map_err(|error| {
-            CompatArtifactError::Failed(format!("failed to expand {relative}: {error:#}"))
-        })?;
-        Ok(Some(expanded.into_bytes()))
+        Err(CompatArtifactError::Failed(format!(
+            "generation artifact {relative} could not be verified"
+        )))
     }
 
     /// Returns the active output profile name (`copy` or `normalize`).
@@ -452,29 +523,52 @@ impl Registry {
         handles
     }
 
-    /// Reloads `result.txt`/`hls.txt` when the update marker content changed.
+    /// Reloads the catalog when the update marker changed or when the
+    /// committed generation pointer no longer matches the loaded catalog.
     ///
     /// The marker is written atomically at the end of `iptv-rs update`; using
     /// its run-id content rather than mtime avoids coarse filesystem timestamp
-    /// resolution and keeps the check safe for same-second updates.
+    /// resolution and keeps the check safe for same-second updates. Comparing
+    /// the pointer target with the catalog also closes the rollback
+    /// marker/pointer race where a reader consumed the new marker before the
+    /// pointer switch.
     pub async fn reload_if_changed(&self) -> Result<bool> {
-        let Some(marker) = read_reload_marker(&self.inner.settings.output_dir).await else {
-            return Ok(false);
-        };
-        if self.marker_matches(&marker) {
+        if !self.reload_needed().await? {
             return Ok(false);
         }
-
         let _guard = self.inner.reload_lock.lock().await;
-        let Some(marker) = read_reload_marker(&self.inner.settings.output_dir).await else {
-            return Ok(false);
-        };
-        if self.marker_matches(&marker) {
+        if !self.reload_needed().await? {
             return Ok(false);
         }
+        let marker = read_reload_marker(&self.inner.settings.output_dir).await;
         self.swap_catalog().await?;
-        self.set_marker(Some(marker));
+        self.set_marker(marker);
         Ok(true)
+    }
+
+    async fn reload_needed(&self) -> Result<bool> {
+        let marker = read_reload_marker(&self.inner.settings.output_dir).await;
+        if marker
+            .as_deref()
+            .is_some_and(|marker| !self.marker_matches(marker))
+        {
+            return Ok(true);
+        }
+        self.generation_differs_from_catalog()
+    }
+
+    fn generation_differs_from_catalog(&self) -> Result<bool> {
+        if self.inner.settings.candidates_file.is_some() {
+            return Ok(false);
+        }
+        match self.current_generation()? {
+            Some(loaded) => match self.catalog().loaded_generation() {
+                Some(info) => Ok(info.run_id != loaded.manifest.run_id
+                    || info.manifest_checksum != loaded.manifest.checksum),
+                None => Ok(true),
+            },
+            None => Ok(self.catalog().loaded_generation().is_some()),
+        }
     }
 
     /// Unconditionally reloads the catalog from the configured output files.
@@ -495,7 +589,7 @@ impl Registry {
 
         // Snapshot the old runtime without holding the write lock across
         // awaits while updating or spawning actors.
-        let (old_catalog, old_channels, old_retained) = {
+        let (old_catalog, old_channels, old_actor_ids, old_actors, old_retained) = {
             let runtime = self
                 .inner
                 .runtime
@@ -504,59 +598,86 @@ impl Registry {
             (
                 runtime.catalog.clone(),
                 runtime.channels.clone(),
-                runtime
-                    .retained
-                    .iter()
-                    .map(|retained| {
-                        (
-                            retained.key.clone(),
-                            retained.identifiers.clone(),
-                            retained.handle.clone(),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
+                runtime.actor_ids.clone(),
+                runtime.actors.clone(),
+                runtime.retained.clone(),
             )
         };
 
         let mut channels: HashMap<ChannelKey, Arc<ChannelHandle>> =
             HashMap::with_capacity(catalog.channels().len());
         let mut channel_order: Vec<ChannelKey> = Vec::with_capacity(catalog.channels().len());
+        let mut actor_ids: HashMap<ChannelKey, String> =
+            HashMap::with_capacity(catalog.channels().len());
+        let mut actors: HashMap<String, Arc<ChannelHandle>> =
+            HashMap::with_capacity(catalog.channels().len());
         let mut retained: Vec<RetainedActor> = Vec::new();
         let mut to_shutdown: Vec<Arc<ChannelHandle>> = Vec::new();
+        let mut reused: Vec<Arc<ChannelHandle>> = Vec::new();
         let mut hot_updated = 0usize;
         let mut spawned = 0usize;
 
         for channel in catalog.channels() {
             let key = channel.key.clone();
+            let actor_id = actor_id_for(&catalog, &key);
             channel_order.push(key.clone());
-            let existing_in_catalog = old_channels.get(&key).cloned();
-            let existing = existing_in_catalog.clone().or_else(|| {
-                old_retained
-                    .iter()
-                    .find(|(retained_key, _, _)| retained_key == &key)
-                    .map(|(_, _, handle)| handle.clone())
-            });
+            let old_same_key = old_channels.get(&key).cloned();
+            let old_actor_id_same_key = old_actor_ids.get(&key).cloned();
+            // Match by immutable actor id first so a rename/recategorization
+            // keeps the same actor and sequence state; fall back to legacy key
+            // matching for channels without a canonical channel_id.
+            let existing = old_actors
+                .get(&actor_id)
+                .cloned()
+                .or_else(|| old_same_key.clone())
+                .or_else(|| {
+                    old_retained
+                        .iter()
+                        .find(|retained| retained.actor_id == actor_id || retained.key == key)
+                        .map(|retained| retained.handle.clone())
+                });
             if let Some(handle) = existing {
-                let unchanged = existing_in_catalog.is_some()
+                let identity_matches = old_actors
+                    .get(&actor_id)
+                    .is_some_and(|old| Arc::ptr_eq(old, &handle))
+                    || old_actor_id_same_key.as_deref() == Some(actor_id.as_str());
+                let unchanged = identity_matches
+                    && old_same_key
+                        .as_ref()
+                        .is_some_and(|old| Arc::ptr_eq(old, &handle))
                     && old_catalog
                         .channel(&key)
                         .is_some_and(|old| same_channel_definition(old, channel));
                 if unchanged {
-                    channels.insert(key, handle);
+                    reused.push(handle.clone());
+                    channels.insert(key.clone(), handle.clone());
+                    actor_ids.insert(key, actor_id.clone());
+                    actors.insert(actor_id, handle);
                     continue;
                 }
-                // Hot update: apply the new candidate pool in place without
-                // cancelling a running producer or resetting sequence/grace
-                // state. Only spawn a fresh actor if the old one has stopped.
+                // Hot update: apply the new candidate pool/key in place
+                // without cancelling a running producer or resetting
+                // sequence/grace/recovery state.
                 if handle.update_channel(channel.clone()).await {
                     hot_updated += 1;
-                    channels.insert(key, handle);
+                    reused.push(handle.clone());
+                    channels.insert(key.clone(), handle.clone());
+                    actor_ids.insert(key, actor_id.clone());
+                    actors.insert(actor_id, handle);
                     continue;
                 }
                 to_shutdown.push(handle);
             }
+            if let Some(previous) = old_same_key
+                && !to_shutdown
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, &previous))
+            {
+                to_shutdown.push(previous);
+            }
             let handle = spawn_channel_actor(
                 channel.clone(),
+                actor_id.clone(),
                 self.inner.settings.clone(),
                 self.inner.producer_config.clone(),
                 self.inner.budget.clone(),
@@ -564,18 +685,30 @@ impl Registry {
             )
             .await?;
             spawned += 1;
-            channels.insert(key, handle);
+            reused.push(handle.clone());
+            channels.insert(key.clone(), handle.clone());
+            actor_ids.insert(key, actor_id.clone());
+            actors.insert(actor_id, handle);
         }
 
+        let was_reused =
+            |handle: &Arc<ChannelHandle>| reused.iter().any(|used| Arc::ptr_eq(used, handle));
+
         // Channels removed from the catalog: keep playing actors reachable
-        // until they go idle, then shut them down on a later reload.
+        // until they go idle, then shut them down on a later reload. Actors
+        // that were re-keyed by a rename are in `reused` and are not removed.
         for (key, handle) in &old_channels {
-            if channels.contains_key(key) {
+            if channels.contains_key(key) || was_reused(handle) {
                 continue;
             }
+            let actor_id = old_actor_ids
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| actor_id_for(&old_catalog, key));
             if retained_handle_is_reachable(handle) {
                 retained.push(RetainedActor {
                     key: key.clone(),
+                    actor_id,
                     identifiers: retained_identifiers(&old_catalog, key),
                     handle: handle.clone(),
                 });
@@ -583,18 +716,19 @@ impl Registry {
                 to_shutdown.push(handle.clone());
             }
         }
-        for (key, identifiers, handle) in &old_retained {
-            if channels.contains_key(key) || retained.iter().any(|entry| &entry.key == key) {
+        for old in old_retained {
+            if channels.contains_key(&old.key)
+                || was_reused(&old.handle)
+                || retained
+                    .iter()
+                    .any(|entry| Arc::ptr_eq(&entry.handle, &old.handle))
+            {
                 continue;
             }
-            if retained_handle_is_reachable(handle) {
-                retained.push(RetainedActor {
-                    key: key.clone(),
-                    identifiers: identifiers.clone(),
-                    handle: handle.clone(),
-                });
+            if retained_handle_is_reachable(&old.handle) {
+                retained.push(old);
             } else {
-                to_shutdown.push(handle.clone());
+                to_shutdown.push(old.handle);
             }
         }
 
@@ -602,6 +736,8 @@ impl Registry {
             catalog: Arc::new(catalog),
             channels,
             channel_order,
+            actor_ids,
+            actors,
             retained,
         };
         let old = {
@@ -612,6 +748,9 @@ impl Registry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::replace(&mut *runtime, replacement)
         };
+        // Any generation file may have changed underneath the pointer; force
+        // compatibility reads to re-verify against the new committed state.
+        self.invalidate_generation_cache();
         let current = self.catalog();
         let changed = old.catalog.channels().len() != current.channels().len()
             || old
@@ -680,10 +819,14 @@ async fn build_runtime(
     let catalog = Arc::new(catalog);
     let mut channels = HashMap::with_capacity(catalog.channels().len());
     let mut channel_order = Vec::with_capacity(catalog.channels().len());
+    let mut actor_ids = HashMap::with_capacity(catalog.channels().len());
+    let mut actors = HashMap::with_capacity(catalog.channels().len());
     for channel in catalog.channels() {
         let key = channel.key.clone();
+        let actor_id = actor_id_for(&catalog, &key);
         let handle = spawn_channel_actor(
             channel.clone(),
+            actor_id.clone(),
             settings.clone(),
             producer_config.clone(),
             budget.clone(),
@@ -691,14 +834,28 @@ async fn build_runtime(
         )
         .await?;
         channel_order.push(key.clone());
-        channels.insert(key, handle);
+        channels.insert(key.clone(), handle.clone());
+        actor_ids.insert(key, actor_id.clone());
+        actors.insert(actor_id, handle);
     }
     Ok(RuntimeCatalog {
         catalog,
         channels,
         channel_order,
+        actor_ids,
+        actors,
         retained: Vec::new(),
     })
+}
+
+/// Immutable actor identity for a catalog channel: the canonical channel_id
+/// when the identity registry/generation provides one, otherwise the legacy
+/// channel key (pre-identity deployments and in-memory fixtures).
+fn actor_id_for(catalog: &Catalog, key: &ChannelKey) -> String {
+    catalog
+        .channel_id_for_key(key)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| key.as_str().to_string())
 }
 
 /// True while a retained (removed-from-catalog) actor may still serve an

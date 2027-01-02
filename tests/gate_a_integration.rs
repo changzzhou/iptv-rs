@@ -780,10 +780,17 @@ async fn running_actor_hot_reload_keeps_producer_and_applies_new_candidates() {
     let runtime = directory.path().join("runtime");
     fs::create_dir_all(&output).expect("output dir");
     fs::create_dir_all(&runtime).expect("runtime dir");
+    // Start from a committed generation so the channel already has its
+    // immutable canonical channel_id (the production Gate A layout).
+    let config = local_config(&output, &runtime);
+    let mut initial_channels = vec![plan("热点", "Hot", std::slice::from_ref(&primary_url))];
+    write_run(&config, "run-hot-0", &mut initial_channels).await;
+    let _ = channel;
     let mut settings = base_settings(&output, TranscodeMode::Copy);
     settings.runtime_dir = Some(runtime.clone());
     settings.idle_seconds = 30.0;
-    let app = RunningApp::start(settings, Catalog::from_channels(vec![channel])).await;
+    let catalog = Catalog::load(&output, None).expect("initial catalog");
+    let app = RunningApp::start(settings, catalog).await;
     let client = http_client();
 
     let response = wait_for_playlist_200(
@@ -812,7 +819,6 @@ async fn running_actor_hot_reload_keeps_producer_and_applies_new_candidates() {
 
     // Publish a new generation for the same channel: the active primary is
     // pruned and a new (live) backup candidate is added.
-    let config = local_config(&output, &runtime);
     let mut channels = vec![plan("热点", "Hot", std::slice::from_ref(&backup_url))];
     write_run(&config, "run-hot-1", &mut channels).await;
     let changed = app.state.registry.reload_now().await.expect("reload");

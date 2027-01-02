@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use axum::Router;
+use axum::http::{HeaderName, header};
 use axum::routing::{get, post};
 use chrono::{SecondsFormat, Utc};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -196,7 +197,18 @@ pub fn router(state: AppState) -> Router {
             CorsLayer::new()
                 .allow_origin(Any)
                 .allow_methods(Any)
-                .allow_headers(Any),
+                .allow_headers(Any)
+                // H5/browser verifiers must be able to read Retry-After (and
+                // range/ambiguity metadata) from cross-origin responses.
+                .expose_headers(vec![
+                    header::RETRY_AFTER,
+                    header::CONTENT_LENGTH,
+                    header::CONTENT_RANGE,
+                    header::ACCEPT_RANGES,
+                    header::CONTENT_TYPE,
+                    HeaderName::from_static("x-iptv-ambiguous"),
+                    HeaderName::from_static("x-iptv-canonical-channel-id"),
+                ]),
         )
         .layer(TraceLayer::new_for_http())
         .with_state(state)

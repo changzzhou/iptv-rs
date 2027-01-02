@@ -131,6 +131,9 @@ pub struct ChannelSnapshot {
     pub grace_remaining_ms: u64,
     pub output_fingerprint: Option<OutputFingerprint>,
     pub copy_no_failover_override: bool,
+    /// Number of candidates actually verified with a matching copy
+    /// fingerprint in this session (0 outside copy).
+    pub copy_verified_candidates: usize,
     pub segments_published_total: u64,
     pub segments_dropped_total: u64,
     pub segments_rejected_total: u64,
@@ -170,16 +173,28 @@ impl ChannelShared {
 
 /// Cheap handle used by the registry and HTTP routes.
 pub struct ChannelHandle {
-    key: ChannelKey,
+    /// Immutable actor identity (canonical channel_id when available, legacy
+    /// channel key otherwise). Renames/recategorization never change it.
+    actor_id: String,
     shared: Arc<ChannelShared>,
     commands: mpsc::Sender<ActorCommand>,
     join: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl ChannelHandle {
-    /// Returns the channel key.
-    pub fn key(&self) -> &ChannelKey {
-        &self.key
+    /// Returns the current (mutable) catalog channel key from the snapshot.
+    pub fn key(&self) -> ChannelKey {
+        ChannelKey::from_trusted(self.snapshot().key.clone())
+    }
+
+    /// Returns the immutable actor identity.
+    pub fn actor_id(&self) -> &str {
+        &self.actor_id
+    }
+
+    /// Returns the immutable actor key used for segment filenames and state.
+    pub fn actor_key(&self) -> ChannelKey {
+        ChannelKey::from_trusted(self.actor_id.clone())
     }
 
     /// Returns the latest runtime snapshot without contacting the actor.
@@ -392,27 +407,34 @@ enum ProducerStart {
 
 pub(crate) async fn spawn_channel_actor(
     channel: ChannelDefinition,
+    actor_id: String,
     settings: Arc<Settings>,
     producer_config: ProducerConfig,
     budget: Arc<Semaphore>,
     segments: SegmentStore,
 ) -> anyhow::Result<Arc<ChannelHandle>> {
     let key = channel.key.clone();
-    let channel_dir = channel_dir(&producer_config.runtime_dir, &key);
+    let legacy_channel_key = key.as_str().to_string();
+    let actor_key = ChannelKey::from_trusted(actor_id.clone());
+    let channel_dir = channel_dir(&producer_config.runtime_dir, &actor_key);
     let segments_dir = channel_dir.join("segments");
     tokio::fs::create_dir_all(&segments_dir).await?;
 
+    // Sequence state is keyed by immutable actor identity (canonical
+    // channel_id), never by the mutable channel key.
     let state_dir = resolve_state_dir(&producer_config.runtime_dir, settings.state_dir.as_deref());
     let sequence_store = if settings.persist_sequence_state {
-        match SequenceStateStore::open(
+        match SequenceStateStore::open_with_legacy(
             &state_dir,
-            key.as_str(),
+            &actor_id,
+            Some(&legacy_channel_key),
             settings.sequence_reservation_block,
         ) {
             Ok(store) => Some(store),
             Err(error) => {
                 warn!(
                     channel = %key,
+                    actor_id = %actor_id,
                     state_dir = %state_dir.display(),
                     %error,
                     "cannot open sequence state store; new segment publication will be blocked"
@@ -454,6 +476,7 @@ pub(crate) async fn spawn_channel_actor(
 
     let actor = ChannelActor::new(
         channel,
+        actor_id.clone(),
         settings,
         producer_config,
         budget,
@@ -472,7 +495,7 @@ pub(crate) async fn spawn_channel_actor(
     let join = tokio::spawn(actor.run());
 
     Ok(Arc::new(ChannelHandle {
-        key,
+        actor_id,
         shared,
         commands: command_tx,
         join: Mutex::new(Some(join)),
@@ -520,6 +543,7 @@ fn empty_snapshot(
         grace_remaining_ms: 0,
         output_fingerprint: None,
         copy_no_failover_override: false,
+        copy_verified_candidates: 0,
         segments_published_total: 0,
         segments_dropped_total: 0,
         segments_rejected_total: 0,
@@ -540,6 +564,9 @@ fn empty_snapshot(
 
 struct ChannelActor {
     channel: ChannelDefinition,
+    /// Immutable actor identity used for sequence state, segment URIs and
+    /// actor reuse across catalog renames/recategorization.
+    actor_id: String,
     /// Latest candidate pool from the catalog (never contains retained
     /// in-flight sources omitted by a newer generation).
     catalog_candidates: Vec<crate::domain::source::CandidateSource>,
@@ -582,6 +609,9 @@ struct ChannelActor {
     copy_group: Option<CopyGroup>,
     session_copy_fingerprint: Option<CopyFingerprint>,
     copy_no_failover_override: bool,
+    /// Candidate indices actually verified with a matching copy fingerprint
+    /// (pre-verified copy group + runtime first-segment verification).
+    verified_copy_candidates: HashSet<usize>,
     auto_copy_fallback_used: bool,
     hw_decode_fallback_used: bool,
     session_visible: bool,
@@ -644,6 +674,7 @@ impl ChannelActor {
     #[allow(clippy::too_many_arguments)]
     fn new(
         channel: ChannelDefinition,
+        actor_id: String,
         settings: Arc<Settings>,
         producer_config: ProducerConfig,
         budget: Arc<Semaphore>,
@@ -660,7 +691,8 @@ impl ChannelActor {
         corrupt_recovered: bool,
     ) -> Self {
         let catalog_candidates = channel.candidates.clone();
-        let channel_dir = channel_dir(&producer_config.runtime_dir, &channel.key);
+        let actor_key = ChannelKey::from_trusted(actor_id.clone());
+        let channel_dir = channel_dir(&producer_config.runtime_dir, &actor_key);
         let segments_dir = channel_dir.join("segments");
         let switch_guard = SwitchGuard::new(
             settings.switch_cooldown_seconds,
@@ -683,6 +715,7 @@ impl ChannelActor {
         let _ = corrupt_recovered;
         let mut actor = Self {
             channel,
+            actor_id,
             catalog_candidates,
             settings,
             producer_config,
@@ -720,6 +753,7 @@ impl ChannelActor {
             copy_group,
             session_copy_fingerprint: None,
             copy_no_failover_override: false,
+            verified_copy_candidates: HashSet::new(),
             auto_copy_fallback_used: false,
             hw_decode_fallback_used: false,
             session_visible: false,
@@ -783,7 +817,10 @@ impl ChannelActor {
 
     fn new_playlist(&self) -> PlaylistWriter {
         let mut writer = PlaylistWriter::new(PlaylistConfig {
-            channel_key: self.channel.key.as_str().to_string(),
+            // Segment URIs follow the immutable actor identity so a catalog
+            // rename/recategorization never invalidates already-published
+            // segment URLs or the segment index.
+            channel_key: self.actor_id.clone(),
             segment_seconds: self.settings.segment_seconds,
             holdback_seconds: self.settings.holdback_seconds,
             startup_holdback_seconds: Some(self.settings.startup_holdback_seconds),
@@ -900,12 +937,69 @@ impl ChannelActor {
             }
         };
         self.permit = Some(permit);
+        self.prepare_session_plan().await;
         self.begin_session(now, was_failed_idle);
         let initial_index = self.choose_initial_candidate(now);
         self.spawn_producer_for(initial_index, now, ProducerStart::SessionStart)
             .await;
         self.publish_snapshot();
         Ok(())
+    }
+
+    /// Returns the key used for segment filenames/index entries. It is the
+    /// immutable actor identity, never the mutable channel key.
+    fn segment_key(&self) -> ChannelKey {
+        ChannelKey::from_trusted(self.actor_id.clone())
+    }
+
+    /// Resolves the session output plan. In `auto` mode a candidate copy
+    /// group must be *actually verified* (first segment TS + ffprobe
+    /// fingerprint of at least two candidates); when that fails the session
+    /// conservatively normalizes instead of claiming a copy group.
+    async fn prepare_session_plan(&mut self) {
+        self.refresh_session_plan();
+        self.verified_copy_candidates.clear();
+        // `auto` copy selection is metadata-prefiltered and must be backed by
+        // actual verification of at least two same-fingerprint candidates
+        // before the session is allowed to claim copy. Explicit
+        // `transcode_mode=copy` is an operator override: it does not probe
+        // backup candidates at startup (failover candidates are verified by
+        // their first segment when actually used).
+        if self.settings.transcode_mode == TranscodeMode::Auto
+            && self.video_strategy == VideoStrategy::Copy
+        {
+            let candidate_indices = self
+                .copy_group
+                .as_ref()
+                .map(|group| group.candidate_indices.clone())
+                .unwrap_or_default();
+            match self.verify_copy_group_actual(&candidate_indices).await {
+                Some(group) => {
+                    for index in &group.candidate_indices {
+                        self.verified_copy_candidates.insert(*index);
+                    }
+                    self.copy_group = Some(group);
+                }
+                None => {
+                    self.video_strategy = VideoStrategy::Normalize;
+                    self.copy_group = None;
+                }
+            }
+        }
+        self.copy_no_failover_override = match self.video_strategy {
+            VideoStrategy::Copy => {
+                if self.settings.transcode_mode == TranscodeMode::Auto {
+                    self.verified_copy_candidates.len() < 2
+                        || self
+                            .copy_group
+                            .as_ref()
+                            .is_none_or(|group| group.candidate_indices.len() < 2)
+                } else {
+                    self.channel.candidates.len() < 2
+                }
+            }
+            VideoStrategy::Normalize => false,
+        };
     }
 
     /// Recomputes the session output plan from the current candidate pool.
@@ -929,17 +1023,178 @@ impl ChannelActor {
             self.video_strategy == VideoStrategy::Copy && self.channel.candidates.len() < 2;
     }
 
-    fn apply_channel_update(&mut self, channel: ChannelDefinition) {
-        if channel.key != self.channel.key {
-            warn!(
-                channel = %self.channel.key,
-                incoming = %channel.key,
-                "ignoring hot channel update for a different channel key"
-            );
-            return;
+    /// Classifies an `upstream_http` ffmpeg failure with one independent
+    /// HTTP/HLS probe. Permanent 4xx/TLS errors return a non-retryable class
+    /// so the same source is never retried; a healthy or transient probe keeps
+    /// the retryable classification.
+    async fn resolve_upstream_http_class(&mut self, current: Option<usize>) -> ErrorClass {
+        let Some(index) = current else {
+            return ErrorClass::UpstreamHttp;
+        };
+        let Some(candidate) = self.channel.candidates.get(index).cloned() else {
+            return ErrorClass::UpstreamHttp;
+        };
+        let timeout =
+            Duration::from_secs_f64(self.settings.upstream_read_timeout_seconds.clamp(1.0, 3.0));
+        let result = probe_source_http(&candidate.url, &candidate.headers, timeout).await;
+        match result.class {
+            Some(probe_class) => {
+                self.last_error = Some(redact_text(&format!(
+                    "independent HTTP probe classified upstream failure: {}",
+                    probe_class.as_str()
+                )));
+                probe_class
+            }
+            None => ErrorClass::UpstreamHttp,
         }
+    }
+
+    /// Actually verifies the metadata-prefiltered copy group before a session
+    /// is allowed to claim `copy` in explicit-verification (`auto`) mode.
+    ///
+    /// At least two candidates must yield a real first TS segment that:
+    /// - passes lightweight H.264/SPS/PPS/IDR validation and has an audio
+    ///   stream (copy re-encodes it to AAC-LC);
+    /// - probes as H.264 8-bit 4:2:0 with compatible stream parameters.
+    ///
+    /// Returns `None` when fewer than the required number can be verified;
+    /// callers then conservatively run the session in `normalize` mode.
+    /// Verification uses one-shot HTTP fetch + ffprobe (no persistent
+    /// producer), so failover still reuses the channel's existing budget slot.
+    async fn verify_copy_group_actual(&mut self, candidate_indices: &[usize]) -> Option<CopyGroup> {
+        let required = self.settings.copy_min_verified_candidates.max(2);
+        let total_budget =
+            Duration::from_secs_f64(self.settings.upstream_read_timeout_seconds.clamp(2.0, 5.0));
+        let deadline = Instant::now() + total_budget;
+        let client = reqwest::Client::builder()
+            .timeout(total_budget)
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .ok()?;
+        let mut verified: Vec<(usize, CopyFingerprint)> = Vec::new();
+        for index in candidate_indices
+            .iter()
+            .copied()
+            .take(COPY_VERIFY_MAX_CANDIDATES)
+        {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if self
+                .backoffs
+                .get(index)
+                .is_some_and(|backoff| backoff.is_frozen(Instant::now()))
+            {
+                continue;
+            }
+            let Some(candidate) = self.channel.candidates.get(index).cloned() else {
+                continue;
+            };
+            if let Some(fingerprint) = self
+                .verify_copy_candidate(&client, &candidate, deadline)
+                .await
+            {
+                verified.push((index, fingerprint));
+            }
+        }
+        if verified.len() < required {
+            return None;
+        }
+        let mut best: Option<(Vec<usize>, CopyFingerprint)> = None;
+        for (_, anchor) in &verified {
+            let mut indices: Vec<usize> = verified
+                .iter()
+                .filter(|(_, fingerprint)| anchor.compatible_with(fingerprint))
+                .map(|(index, _)| *index)
+                .collect();
+            indices.sort_unstable();
+            if indices.len() >= required
+                && best
+                    .as_ref()
+                    .is_none_or(|(current, _)| indices.len() > current.len())
+            {
+                best = Some((indices, anchor.clone()));
+            }
+        }
+        best.map(|(candidate_indices, fingerprint)| CopyGroup {
+            candidate_indices,
+            fingerprint,
+        })
+    }
+
+    async fn verify_copy_candidate(
+        &self,
+        client: &reqwest::Client,
+        candidate: &crate::domain::source::CandidateSource,
+        deadline: Instant,
+    ) -> Option<CopyFingerprint> {
+        let segment = fetch_copy_verify_segment(client, candidate, deadline).await?;
+        let requirements = TsRequirements {
+            require_h264: true,
+            require_sps_pps: true,
+            require_first_frame_idr: true,
+            require_audio_aac_lc: false,
+            ..TsRequirements::default()
+        };
+        let report = validate_ts_bytes(&segment, &requirements).ok()?;
+        // Copy re-encodes the source audio to AAC-LC; a source without an
+        // audio stream cannot produce a compliant copy output.
+        report.audio_pid?;
+        let verify_dir = self.producer_config.runtime_dir.join("copy-verify");
+        tokio::fs::create_dir_all(&verify_dir).await.ok()?;
+        let counter = COPY_VERIFY_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = verify_dir.join(format!("{}-{counter}.ts", std::process::id()));
+        if tokio::fs::write(&path, &segment).await.is_err() {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = tokio::fs::remove_file(&path).await;
+            return None;
+        }
+        let probe_timeout = remaining
+            .min(Duration::from_secs(2))
+            .max(Duration::from_millis(300));
+        let probe_result =
+            probe_segment(&self.producer_config.ffprobe_path, &path, probe_timeout).await;
+        let _ = tokio::fs::remove_file(&path).await;
+        let probe = probe_result.ok()?;
+        if probe.video_codec.as_deref() != Some("h264") || probe.audio_codec.is_none() {
+            return None;
+        }
+        if probe.pix_fmt.as_deref().is_some_and(|pix_fmt| {
+            let lower = pix_fmt.to_ascii_lowercase();
+            !lower.starts_with("yuv420p") || lower.contains("10") || lower.contains("12")
+        }) {
+            return None;
+        }
+        if probe.bit_depth.is_some_and(|depth| depth != 8) {
+            return None;
+        }
+        let mut fingerprint = probe.copy_fingerprint();
+        // Copy always re-encodes audio to the configured AAC-LC output.
+        fingerprint.audio_codec = Some("aac_low".to_string());
+        fingerprint.audio_sample_rate = Some(self.output_fingerprint.audio_sample_rate);
+        fingerprint.audio_channels = Some(self.output_fingerprint.audio_channels);
+        fingerprint.audio_bitrate_kbps = Some(self.output_fingerprint.audio_bitrate_kbps);
+        Some(fingerprint)
+    }
+
+    fn apply_channel_update(&mut self, channel: ChannelDefinition) {
+        // The registry matches actors by immutable actor_id (canonical
+        // channel_id); a mutable channel key / name / category change updates
+        // the same actor in place and keeps sequence/grace/recovery state.
         let old_candidates = std::mem::take(&mut self.channel.candidates);
         let new_candidates = channel.candidates;
+        if channel.key != self.channel.key {
+            info!(
+                actor_id = %self.actor_id,
+                old_key = %self.channel.key,
+                new_key = %channel.key,
+                "channel identity key changed; updating actor in place"
+            );
+        }
+        self.channel.key = channel.key;
         self.channel.name = channel.name;
         self.channel.category = channel.category;
         self.catalog_candidates = new_candidates;
@@ -999,6 +1254,11 @@ impl ChannelActor {
             .iter()
             .filter_map(|index| remap(Some(*index)))
             .collect();
+        self.verified_copy_candidates = self
+            .verified_copy_candidates
+            .iter()
+            .filter_map(|index| remap(Some(*index)))
+            .collect();
         if let Some(group) = &self.copy_group {
             let remapped: Vec<usize> = group
                 .candidate_indices
@@ -1015,6 +1275,7 @@ impl ChannelActor {
             // Idle/FailedIdle: plan the next session from the new pool. Grace
             // playlist, FailedIdle retry countdown and sequence state are
             // deliberately preserved.
+            self.verified_copy_candidates.clear();
             self.refresh_session_plan();
         }
         self.publish_snapshot();
@@ -1067,7 +1328,6 @@ impl ChannelActor {
     }
 
     fn begin_session(&mut self, now: Instant, recovering_from_failed_idle: bool) {
-        self.refresh_session_plan();
         self.session_copy_fingerprint = None;
         self.auto_copy_fallback_used = false;
         self.hw_decode_fallback_used = false;
@@ -1206,13 +1466,13 @@ impl ChannelActor {
             .producer_config
             .runtime_dir
             .join("hls")
-            .join(self.channel.key.as_str())
+            .join(&self.actor_id)
             .join(format!("attempt-{generation}-source-{index}"));
         self.attempt_dirs.insert(generation, attempt_dir);
 
         let handle = spawn_producer(
             generation,
-            self.channel.key.as_str(),
+            &self.actor_id,
             index,
             &source,
             &self.producer_config,
@@ -1479,7 +1739,16 @@ impl ChannelActor {
                     .session_copy_fingerprint
                     .as_ref()
                     .or_else(|| self.copy_group.as_ref().map(|group| &group.fingerprint));
-                TsRequirements::for_copy(expected)
+                let mut requirements = TsRequirements::for_copy(expected);
+                // Copy video is passed through, but audio is always re-encoded
+                // to the session AAC-LC target; validate the actual output
+                // audio parameters, never the upstream source ones.
+                requirements.expected_audio_codec =
+                    Some(self.output_fingerprint.audio_profile.clone());
+                requirements.expected_audio_sample_rate =
+                    Some(self.output_fingerprint.audio_sample_rate);
+                requirements.expected_audio_channels = Some(self.output_fingerprint.audio_channels);
+                requirements
             }
         };
         requirements.min_duration_seconds = Some(self.producer_config.segment_min_seconds);
@@ -1603,22 +1872,38 @@ impl ChannelActor {
                             .await;
                             return;
                         }
+                        self.verified_copy_candidates.insert(producer_index);
+                        if self.video_strategy == VideoStrategy::Copy
+                            && self.verified_copy_candidates.len() >= 2
+                        {
+                            self.copy_no_failover_override = false;
+                        }
                     } else {
-                        let metadata_expected = CopyFingerprint::from_source_metadata(
-                            &self.channel.candidates[producer_index].metadata,
-                        );
-                        if let Some(metadata_expected) = &metadata_expected
-                            && !actual.compatible_with(metadata_expected)
+                        // Prefer the actual verified group anchor when present;
+                        // otherwise fall back to the metadata prefilter.
+                        let expected = self
+                            .copy_group
+                            .as_ref()
+                            .map(|group| group.fingerprint.clone())
+                            .or_else(|| {
+                                CopyFingerprint::from_source_metadata(
+                                    &self.channel.candidates[producer_index].metadata,
+                                )
+                            });
+                        if let Some(expected) = &expected
+                            && !actual.compatible_with(expected)
                         {
                             self.on_copy_fingerprint_mismatch(
                                 now,
                                 &source_path,
-                                "actual copy stream differs from candidate metadata".to_string(),
+                                "actual copy stream differs from the verified copy group fingerprint"
+                                    .to_string(),
                             )
                             .await;
                             return;
                         }
                         self.session_copy_fingerprint = Some(actual);
+                        self.verified_copy_candidates.insert(producer_index);
                     }
                 }
             }
@@ -1697,7 +1982,7 @@ impl ChannelActor {
         }
         self.last_segment_completed_at = Some(completed_at);
         self.segments
-            .insert(&self.channel.key, sequence, destination);
+            .insert(&self.segment_key(), sequence, destination);
         self.playlist.push_segment(
             sequence,
             duration,
@@ -1960,6 +2245,17 @@ impl ChannelActor {
         had_segment: bool,
     ) {
         self.start_recovery_round(now);
+        let current = self.active_candidate;
+        // ffmpeg only tells us that an upstream HTTP error happened; it never
+        // yields a trustworthy status. Resolve it with one bounded independent
+        // probe before deciding whether same-source retries are allowed, so
+        // permanent 4xx responses switch immediately instead of being retried.
+        let class = if class == ErrorClass::UpstreamHttp {
+            self.resolve_upstream_http_class(current).await
+        } else {
+            class
+        };
+        let now = Instant::now();
         self.last_error_class = Some(class);
 
         if class.is_local() {
@@ -1971,8 +2267,6 @@ impl ChannelActor {
             // class drives the actual action.
             health.record_error(now, class.is_immediate());
         }
-
-        let current = self.active_candidate;
         if self.recovering_from_failed_idle {
             self.retire_current_producer();
             self.current_producer = None;
@@ -2420,6 +2714,7 @@ impl ChannelActor {
             match self.budget.clone().try_acquire_owned() {
                 Ok(permit) => {
                     self.permit = Some(permit);
+                    self.prepare_session_plan().await;
                     let idx = self.choose_failed_idle_candidate();
                     self.begin_session(now, true);
                     self.spawn_producer_for(idx, now, ProducerStart::SessionStart)
@@ -2654,7 +2949,7 @@ impl ChannelActor {
     }
 
     fn mark_all_segments_evicted(&mut self, now: Instant, failed_grace: bool) {
-        for entry in self.segments.entries_for_channel(&self.channel.key) {
+        for entry in self.segments.entries_for_channel(&self.segment_key()) {
             let eviction = self
                 .evicted_files
                 .entry(entry.sequence)
@@ -2690,7 +2985,7 @@ impl ChannelActor {
     }
 
     async fn remove_segment_file(&mut self, sequence: u64) {
-        if let Some(entry) = self.segments.remove(&self.channel.key, sequence) {
+        if let Some(entry) = self.segments.remove(&self.segment_key(), sequence) {
             if let Err(error) = tokio::fs::remove_file(&entry.path).await {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     debug!(
@@ -2836,6 +3131,7 @@ impl ChannelActor {
             grace_remaining_ms,
             output_fingerprint: Some(self.output_fingerprint.clone()),
             copy_no_failover_override: self.copy_no_failover_override,
+            copy_verified_candidates: self.verified_copy_candidates.len(),
             segments_published_total: self.segments_published_total,
             segments_dropped_total: self.segments_dropped_total,
             segments_rejected_total: self.segments_rejected_total,
@@ -2900,6 +3196,116 @@ pub fn adaptive_grace_formula(settings: &Settings) -> f64 {
 
 fn channel_dir(runtime_dir: &std::path::Path, key: &ChannelKey) -> PathBuf {
     runtime_dir.join("hls").join(key.as_str())
+}
+
+const COPY_VERIFY_MAX_CANDIDATES: usize = 4;
+const COPY_VERIFY_MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
+const COPY_VERIFY_MAX_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+static COPY_VERIFY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn copy_verify_headers(
+    candidate: &crate::domain::source::CandidateSource,
+) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (key, value) in &candidate.headers {
+        let Ok(name) = reqwest::header::HeaderName::from_bytes(key.as_bytes()) else {
+            continue;
+        };
+        let Ok(value) = reqwest::header::HeaderValue::from_str(value) else {
+            continue;
+        };
+        headers.insert(name, value);
+    }
+    headers
+}
+
+/// Fetches the first complete media segment of a candidate for the Gate A copy
+/// eligibility check. Bounded by the supplied deadline and byte caps.
+async fn fetch_copy_verify_segment(
+    client: &reqwest::Client,
+    candidate: &crate::domain::source::CandidateSource,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    let mut current = reqwest::Url::parse(&candidate.url).ok()?;
+    let headers = copy_verify_headers(candidate);
+    for _ in 0..3 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let response = tokio::time::timeout(
+            remaining,
+            client.get(current.clone()).headers(headers.clone()).send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !response.status().is_success()
+            || response
+                .content_length()
+                .is_some_and(|len| len > COPY_VERIFY_MAX_PLAYLIST_BYTES as u64)
+        {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let bytes = tokio::time::timeout(remaining, response.bytes())
+            .await
+            .ok()?
+            .ok()?;
+        if bytes.is_empty() || bytes.len() > COPY_VERIFY_MAX_PLAYLIST_BYTES {
+            return None;
+        }
+        match m3u8_rs::parse_playlist(&bytes).ok()?.1 {
+            m3u8_rs::Playlist::MasterPlaylist(master) => {
+                let variant = master.variants.into_iter().max_by_key(|v| v.bandwidth)?;
+                if variant.uri.trim().is_empty() {
+                    return None;
+                }
+                current = current.join(variant.uri.trim()).ok()?;
+            }
+            m3u8_rs::Playlist::MediaPlaylist(playlist) => {
+                let segment = playlist
+                    .segments
+                    .into_iter()
+                    .find(|segment| !segment.uri.trim().is_empty())?;
+                let segment_url = current.join(segment.uri.trim()).ok()?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let response = tokio::time::timeout(
+                    remaining,
+                    client.get(segment_url).headers(headers.clone()).send(),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                if !response.status().is_success()
+                    || response
+                        .content_length()
+                        .is_some_and(|len| len > COPY_VERIFY_MAX_SEGMENT_BYTES as u64)
+                {
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let bytes = tokio::time::timeout(remaining, response.bytes())
+                    .await
+                    .ok()?
+                    .ok()?;
+                if bytes.is_empty() || bytes.len() > COPY_VERIFY_MAX_SEGMENT_BYTES {
+                    return None;
+                }
+                return Some(bytes.to_vec());
+            }
+        }
+    }
+    None
 }
 
 fn unix_millis() -> u64 {
