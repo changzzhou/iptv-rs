@@ -325,11 +325,16 @@ impl TemplateIndex {
         let primary = alias.get_primary(raw_name);
         let primary_normalized = format_name(&primary);
         let raw_normalized = format_name(raw_name);
+        // Prefer an exact template-name match before falling back to the
+        // display alias primary. When a template keeps two channels that the
+        // user alias table would otherwise merge (for example 凤凰卫视 and
+        // 凤凰中文), an entry named after 凤凰卫视 must stay with its own
+        // channel instead of being routed into the alias target.
         let keys = [
-            primary.as_str(),
-            primary_normalized.as_str(),
             raw_name.trim(),
             raw_normalized.as_str(),
+            primary.as_str(),
+            primary_normalized.as_str(),
         ];
 
         if let Some(group) = group {

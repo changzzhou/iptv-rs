@@ -906,3 +906,92 @@ fn migration_from_current_catalog_creates_registry_resolvable_aliases() {
         .expect("old channel key");
     assert_eq!(via_old_key.channel_key, key);
 }
+
+#[tokio::test]
+async fn alias_table_conflict_keeps_phoenix_channels_independent() {
+    let directory = tempdir().expect("temp dir");
+    let config_dir = directory.path().join("config");
+    fs::create_dir_all(&config_dir).expect("config dir");
+    let output = directory.path().join("output");
+
+    fs::write(
+        config_dir.join("config.ini"),
+        "[Settings]\n\
+         source_file = config/demo.txt\n\
+         local_file = config/local.txt\n\
+         open_local = True\n\
+         open_subscribe = False\n\
+         open_epg = False\n\
+         open_m3u_result = True\n\
+         open_rtmp = True\n\
+         speed_test_mode = manual\n\
+         open_update_time = False\n\
+         public_url = http://home.lan:28000\n\
+         logo_url =\n",
+    )
+    .expect("config.ini");
+    fs::write(
+        config_dir.join("demo.txt"),
+        "卫视,#genre#\n凤凰中文\n凤凰卫视\n",
+    )
+    .expect("template");
+    // Display alias table maps 凤凰卫视 to 凤凰中文; the identity registry and
+    // update routing must still keep the two template channels independent.
+    fs::write(config_dir.join("alias.txt"), "凤凰中文,凤凰卫视\n").expect("alias");
+    fs::write(
+        config_dir.join("local.txt"),
+        "凤凰中文,http://example.invalid/fhzw.m3u8\n凤凰卫视,http://example.invalid/fhws.m3u8\n",
+    )
+    .expect("local");
+
+    let report = iptv_rs::update::run_update(
+        &config_dir,
+        &output,
+        iptv_rs::update::UpdateCliOverrides::default(),
+    )
+    .await
+    .expect("update");
+    assert_eq!(
+        report.summary.channels, 2,
+        "both channels must be published"
+    );
+
+    let result_txt = fs::read_to_string(output.join("result.txt")).expect("result.txt");
+    let zw_lines: Vec<&str> = result_txt
+        .lines()
+        .filter_map(|line| line.strip_prefix("凤凰中文,"))
+        .collect();
+    let ws_lines: Vec<&str> = result_txt
+        .lines()
+        .filter_map(|line| line.strip_prefix("凤凰卫视,"))
+        .collect();
+    assert_eq!(zw_lines, vec!["http://example.invalid/fhzw.m3u8"]);
+    assert_eq!(ws_lines, vec!["http://example.invalid/fhws.m3u8"]);
+
+    let registry = IdentityRegistry::load_for_output(&output).expect("registry");
+    let zw = registry
+        .channels()
+        .iter()
+        .find(|record| record.canonical_name == "凤凰中文")
+        .expect("凤凰中文 identity");
+    let ws = registry
+        .channels()
+        .iter()
+        .find(|record| record.canonical_name == "凤凰卫视")
+        .expect("凤凰卫视 identity");
+    assert_ne!(
+        zw.channel_id, ws.channel_id,
+        "independent opaque channel ids"
+    );
+    let zw_candidate = stable_result_id_plain("http://example.invalid/fhzw.m3u8");
+    let ws_candidate = stable_result_id_plain("http://example.invalid/fhws.m3u8");
+    assert!(zw.legacy_candidate_ids.contains(&zw_candidate));
+    assert!(!zw.legacy_candidate_ids.contains(&ws_candidate));
+    assert!(ws.legacy_candidate_ids.contains(&ws_candidate));
+    assert!(!ws.legacy_candidate_ids.contains(&zw_candidate));
+    assert!(!ws.aliases.iter().any(|alias| alias == "凤凰中文"));
+}
+
+fn stable_result_id_plain(url: &str) -> String {
+    iptv_rs::compat::ids::stable_result_id(url, Vec::<(String, Option<String>)>::new())
+}
