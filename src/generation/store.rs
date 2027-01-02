@@ -574,6 +574,11 @@ pub fn rollback_to_generation_with_runtime_dir(
     validate_run_id(target_run_id)?;
     let generations_dir = output_dir.join(GENERATIONS_DIR);
     fs::create_dir_all(&generations_dir)?;
+    // Unify with `write_outputs`: an in-flight update holds `.update.lock`
+    // until its commit finishes, and this rollback waits for it rather than
+    // racing its pointer/mirror transaction. Lock order is always
+    // `.update.lock` -> `.commit.lock`.
+    let _update_lock = acquire_update_lock(output_dir)?;
     let _lock = OutputLock::acquire(&generations_dir.join(".commit.lock"))?;
 
     let previous_pointer = read_pointer_lenient(output_dir);
@@ -610,6 +615,10 @@ pub fn repair_mirrors_with_runtime_dir(
 ) -> Result<RollbackOutcome> {
     let generations_dir = output_dir.join(GENERATIONS_DIR);
     fs::create_dir_all(&generations_dir)?;
+    // Same operation lock as update/rollback: repair-mirrors must not read a
+    // pointer or mirror state that an in-flight update is changing, and an
+    // update must not commit halfway through a repair.
+    let _update_lock = acquire_update_lock(output_dir)?;
     let _lock = OutputLock::acquire(&generations_dir.join(".commit.lock"))?;
 
     let loaded = try_load_current(output_dir)?
@@ -1339,10 +1348,16 @@ impl Drop for OutputLock {
     }
 }
 
-/// Cross-process update lock covering identity/secrets read-modify-write and
-/// the generation commit. This is deliberately a separate lock file from the
-/// short-lived `.commit.lock` used by commit/rollback, so update runs are
-/// serialized end to end without re-entering the same flock.
+/// Cross-process operation lock shared by `write_outputs` (update),
+/// `rollback_to_generation*` and `repair_mirrors*`.
+///
+/// It serializes the whole read-modify-write window so a concurrent update
+/// can never commit after a rollback and overwrite its pointer. Lock order is
+/// always `.update.lock` (operation-level) before `.commit.lock`
+/// (short commit/mirror transaction). `commit_generation` itself only takes
+/// `.commit.lock` because its callers (`write_outputs`) already hold
+/// `.update.lock`; callers must never acquire `.commit.lock` first and then
+/// try to take `.update.lock`.
 pub(crate) fn acquire_update_lock(output_dir: &Path) -> Result<OutputLock> {
     OutputLock::acquire(&output_dir.join(".update.lock"))
 }

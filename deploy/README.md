@@ -102,7 +102,9 @@ sudo docker compose -f /vol2/1000/docker/iptv-rs-src/deploy/compose.28000.yml up
 
 - 监听：`--listen 0.0.0.0:28001` 在 Gate A 下会显式绑定 `[::]:28001` 且 `IPV6_V6ONLY=0`（IPv4/IPv6 双栈）；健康检查仍用 `http://127.0.0.1:28001/stat`。容器能拿到的 IPv6 地址由 `iptv-v6` 网络提供。
 - 只读 secret：serve 挂载 `/run/secrets/iptv-rs:ro` + `IPTV_RS_SECRET_STORE_PATH=/run/secrets/iptv-rs/candidate-secrets.v1.json`；update 挂载同一目录可写。
-- 并发 update 由 `output/.update.lock` 串行化（覆盖 identity registry、secret store 读改写与 generation commit）；commit/rollback 另由 `output/generations/.commit.lock` 串行化；不要在 update 进行中手工删 `generations/`、`current.json` 或 secret store。
+- **锁语义**：`output/.update.lock` 是 update（`write_outputs`）、`rollback` 与 `repair-mirrors` 共用的操作级互斥锁，覆盖 identity registry、secret store 读改写、generation commit/切换 pointer 与镜像事务；`output/generations/.commit.lock` 是底层的短事务锁，获取顺序固定为 `.update.lock` → `.commit.lock`（无反向路径）。因此并发 update 不能在 rollback/repair 之后覆盖 pointer。
+- **损坏 secret store 的 fail-closed**：update 开始时会先读取并校验现有 `candidate-secrets.v1.json`（缺失视为首次运行，创建空 store）；若已有文件不可读/JSON 损坏/checksum 不匹配，update 直接失败并**保留原文件、旧 pointer 与旧 generation**，不会用空 store 覆盖。恢复有效 store（或备份）后再重试。
+- 不要在 update/rollback/repair 进行中手工删 `generations/`、`current.json` 或 secret store。
 
 ## 4. 验证 28001 / 28000
 
@@ -158,7 +160,7 @@ docker compose -f deploy/compose.28000.yml run --rm iptv-rs-update \
 如果 cron/运维脚本不用 compose 而是直接 `docker run` 调 update，必须同样传入：
 `-e IPTV_RS_LOGO_LEGACY_EXTERNAL=true -e PUBLIC_URL=http://home.lan:28000 -e IPTV_RS_RUNTIME_DIR=/run/secrets/iptv-rs`（28001 把 `PUBLIC_URL` 换成 `http://home.lan:28001`）。漏掉 `IPTV_RS_LOGO_LEGACY_EXTERNAL=true` 会让 update 重新写出本地 http logo。
 
-- 回滚是强制事务：校验目标 generation hash/schema → 从 secret store 展开顶层镜像 → 逐文件 rename → 写 `catalog.reload` → 原子切 `current.json` → post-commit 校验；任一步失败保留当前 committed generation。
+- 回滚是强制事务：校验目标 generation hash/schema → 从 secret store 展开顶层镜像 → 逐文件 rename → 写 `catalog.reload` → 原子切 `current.json` → post-commit 校验；任一步失败保留当前 committed generation。`rollback` / `repair-mirrors` 与 `update` 共用 `output/.update.lock`，并发执行时严格串行化。
 - 回滚 generation pointer **不会**清空 `runtime/state` 的序列状态。禁止无序列持久化地降级到旧二进制，除非更换端口/URL 或确认客户端缓存过期。
 - `repair-mirrors` 会按当前 committed generation 重新生成顶层镜像；旧二进制读取的顶层文件被破坏时使用。
 
@@ -206,7 +208,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://home.lan:28000/m3u
 - **QSV/首播临时止血（按真实配置键，均作用于 serve 容器，改后重启）**：
   - `IPTV_RS_QSV_HW_DECODE=false`：禁用 QSV 硬解，走 `qsv_cpu_decode`（CPU 解码 + QSV 编码，已知能通过输出指纹）；代价是失去硬解省 CPU。
   - `IPTV_RS_HLS_PROFILE=compat`：回到 m8 风格时序（3s 分段 / 6s holdback / 30s playlist_wait，关闭 503 容量语义）。
-  - `IPTV_RS_PLAYLIST_WAIT_SECONDS=30`：只拉长首播等待，不改变分段/指纹策略；hotfix 已把 tv_fast 默认从 1.5s 调到 10s，若现场冷启动仍超过 10s 再临时调大。
-  - 这些只是临时止血，不替代 QSV 修复；`IPTV_RS_QSV_HW_DECODE` / `IPTV_RS_HLS_PROFILE` / `IPTV_RS_PLAYLIST_WAIT_SECONDS` 均为真实 env 键。
+  - `IPTV_RS_PLAYLIST_WAIT_SECONDS=30`：只**临时**拉长首播等待，不改变分段/指纹策略；tv_fast 默认仍为 1.5s 非阻塞 503 + `Retry-After`（后台继续启动），生产若需长等待用该 env 临时覆盖，不是默认值。
+  - 这些只是临时覆盖/止血，不替代 QSV 修复，也不是 tv_fast 默认值；`IPTV_RS_QSV_HW_DECODE` / `IPTV_RS_HLS_PROFILE` / `IPTV_RS_PLAYLIST_WAIT_SECONDS` 均为真实 env 键。
 - Gate B/C（完整只读 probe 调度、shadow `SourceQuality`、L1 暖备、自动软切）不在 Gate A 范围，默认关闭。
-- NAS 侧剩余步骤（本轮未执行、未部署、未 push）：① 在 NAS 上构建 `iptv-rs:gate-a` 与 `iptv-rs:gate-a-prod`（绝不覆盖 `iptv-rs:m8`）；② 确认 `/vol2/1000/docker/iptv-rs/{output,runtime,secrets}` 与 `{runtime-prod,secrets-prod}` 存在且 secret 目录权限收紧；③ 确认外部网络 `iptv-v6` 存在且启用 IPv6；④ 用 `docker compose -f deploy/compose.28001.yml run --rm iptv-rs-m5-update` 预跑一轮 update 生成 generation + `candidate-secrets.v1.json`（update 已带 `IPTV_RS_LOGO_LEGACY_EXTERNAL=true`）；⑤ `up -d` 启动 28001 并确认两个容器都在 `iptv-v6`、在 healthcheck 窗口内 `/hls/m3u` 与 `[::1]`/IPv4 健康检查/API 正常；⑥ 在 Linux NAS 上复跑一次真实 QSV 冷频道首播（确认不再先 mismatch 再 CPU fallback，且首次 `/hls` 不再 1.5s 即 503）；⑦ 复跑 H5 验证页与真实电视矩阵后再由 owner 批准 28000 切换到 Gate A（按 §6 保留 m8 回滚现场）。
+- NAS 侧剩余步骤（本轮未执行、未部署、未 push）：① 在 NAS 上构建 `iptv-rs:gate-a` 与 `iptv-rs:gate-a-prod`（绝不覆盖 `iptv-rs:m8`）；② 确认 `/vol2/1000/docker/iptv-rs/{output,runtime,secrets}` 与 `{runtime-prod,secrets-prod}` 存在且 secret 目录权限收紧；③ 确认外部网络 `iptv-v6` 存在且启用 IPv6；④ 用 `docker compose -f deploy/compose.28001.yml run --rm iptv-rs-m5-update` 预跑一轮 update 生成 generation + `candidate-secrets.v1.json`（update 已带 `IPTV_RS_LOGO_LEGACY_EXTERNAL=true`）；⑤ `up -d` 启动 28001 并确认两个容器都在 `iptv-v6`、在 healthcheck 窗口内 `/hls/m3u` 与 `[::1]`/IPv4 健康检查/API 正常；⑥ 在 Linux NAS 上复跑一次真实 QSV 冷频道首播：确认不再出现 QSV 输出指纹 mismatch 后回退 CPU（首次 `/hls` 仍按 1.5s 非阻塞 503 + `Retry-After` SLO，后台 producer 继续启动，后续请求应 200）；若现场需要更长首播等待，按 §7 用 `IPTV_RS_PLAYLIST_WAIT_SECONDS=30` 临时覆盖；⑦ 复跑 H5 验证页与真实电视矩阵后再由 owner 批准 28000 切换到 Gate A（按 §6 保留 m8 回滚现场）。

@@ -11,7 +11,7 @@ use iptv_rs::domain::channel::ChannelKey;
 use iptv_rs::domain::source::SourceOrigin;
 use iptv_rs::generation::{
     GenerationArtifacts, GenerationDraft, GenerationFile, commit_generation, load_pointer,
-    rollback_to_generation, try_load_current,
+    repair_mirrors, rollback_to_generation, try_load_current,
 };
 use iptv_rs::secrets::{SECRET_STORE_SCHEMA, SecretStore, display_url};
 use iptv_rs::update::config::UpdateConfig;
@@ -559,4 +559,288 @@ async fn missing_secret_ref_refuses_generation_commit_and_keeps_pointer() {
             .exists(),
         "failed generation must not be left visible"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_waits_for_the_shared_update_lock() {
+    use std::os::unix::io::AsRawFd;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let output = config.output_dir.clone();
+
+    let mut seed_channels = vec![channel(
+        "CCTV-1",
+        candidate(
+            "http://example.invalid/seed.m3u8?token=SEED",
+            BTreeMap::new(),
+        ),
+    )];
+    run_write(&config, "run-seed", &mut seed_channels).await;
+
+    // Hold the same `.update.lock` path that write_outputs/rollback/repair use.
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(output.join(".update.lock"))
+        .expect("open .update.lock");
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "test must hold .update.lock");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut worker_config = config.clone();
+    worker_config.output_dir = output.clone();
+    let worker_thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut channels = vec![channel(
+            "CCTV-1",
+            candidate("http://example.invalid/new.m3u8?token=NEW", BTreeMap::new()),
+        )];
+        let result = runtime.block_on(write_outputs(
+            &worker_config,
+            "run-after-lock",
+            "2027-01-02 00:00:00",
+            &mut channels,
+            &[],
+            &[],
+        ));
+        let _ = done_tx.send(result.is_ok());
+        result
+    });
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "write_outputs (update) did not wait for the shared .update.lock"
+    );
+    assert_eq!(load_pointer(&output).unwrap().unwrap().run_id, "run-seed");
+
+    drop(lock_file);
+    worker_thread
+        .join()
+        .expect("update thread")
+        .expect("update after lock release");
+    assert_eq!(
+        load_pointer(&output).unwrap().unwrap().run_id,
+        "run-after-lock"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_and_repair_serialize_on_the_same_update_lock() {
+    use std::os::unix::io::AsRawFd;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let output = config.output_dir.clone();
+    let runtime = config.effective_runtime_dir();
+
+    let mut old_channels = vec![channel(
+        "CCTV-1",
+        candidate("http://example.invalid/old.m3u8?token=OLD", BTreeMap::new()),
+    )];
+    run_write(&config, "run-old", &mut old_channels).await;
+    let mut current_channels = vec![channel(
+        "CCTV-1",
+        candidate(
+            "http://example.invalid/current.m3u8?token=CURRENT",
+            BTreeMap::new(),
+        ),
+    )];
+    run_write(&config, "run-current", &mut current_channels).await;
+    assert_eq!(
+        load_pointer(&output).unwrap().unwrap().run_id,
+        "run-current"
+    );
+
+    // Hold `.update.lock` to model an in-flight update's critical section.
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(output.join(".update.lock"))
+        .expect("open .update.lock");
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "test must hold .update.lock");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let rollback_output = output.clone();
+    let rollback_done = done_tx.clone();
+    let rollback_thread = std::thread::spawn(move || {
+        let result = rollback_to_generation(&rollback_output, "run-old");
+        let _ = rollback_done.send(result.is_ok());
+        result
+    });
+    let repair_output = output.clone();
+    let repair_thread = std::thread::spawn(move || {
+        let result = repair_mirrors(&repair_output);
+        let _ = done_tx.send(result.is_ok());
+        result
+    });
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "rollback/repair-mirrors ran while .update.lock was held by an update"
+    );
+
+    // Still under `.update.lock`, commit a new generation like the in-flight
+    // update would at the end of its critical section.
+    let loaded = try_load_current(&output).unwrap().unwrap();
+    let mut pool = Catalog::load(&output, None)
+        .expect("catalog")
+        .full_pool()
+        .expect("pool")
+        .clone();
+    pool.run_id = "run-inflight".to_string();
+    let mut draft = GenerationDraft::new(
+        "run-inflight",
+        "2027-01-02 00:00:00",
+        loaded.manifest.identity.clone(),
+        loaded.manifest.secret_store.clone(),
+    );
+    draft.files.push(GenerationFile::new(
+        "data/candidate-pool.v1.json",
+        serde_json::to_vec_pretty(&pool).expect("pool json"),
+    ));
+    draft.artifacts = GenerationArtifacts {
+        candidate_pool: Some("data/candidate-pool.v1.json".to_string()),
+        ..GenerationArtifacts::default()
+    };
+    let store = SecretStore::load(&SecretStore::path(&runtime)).expect("secret store");
+    commit_generation(&output, draft, &store).expect("in-flight commit");
+    assert_eq!(
+        load_pointer(&output).unwrap().unwrap().run_id,
+        "run-inflight"
+    );
+
+    // Release the shared lock: the queued rollback/repair now run after the
+    // in-flight commit and the rollback must win the final pointer.
+    drop(lock_file);
+    rollback_thread
+        .join()
+        .expect("rollback thread")
+        .expect("rollback after update lock release");
+    repair_thread
+        .join()
+        .expect("repair thread")
+        .expect("repair after update lock release");
+    assert_eq!(
+        load_pointer(&output).unwrap().unwrap().run_id,
+        "run-old",
+        "an in-flight update must not overwrite a rollback queued behind the same lock"
+    );
+    let result_txt = fs::read_to_string(output.join("result.txt")).expect("result.txt");
+    assert!(
+        result_txt.contains("OLD"),
+        "mirrors must match the rolled-back generation: {result_txt}"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_secret_store_fails_closed_and_preserves_old_generation_rollback() {
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let output = config.output_dir.clone();
+    let runtime = config.effective_runtime_dir();
+    let secret_path = SecretStore::path(&runtime);
+
+    let old_url = "http://example.invalid/old.m3u8?token=OLDTOKEN";
+    let mut old_channels = vec![channel("CCTV-1", candidate(old_url, BTreeMap::new()))];
+    let old_candidate_id = old_channels[0].candidates[0].id.clone();
+    run_write(&config, "run-old", &mut old_channels).await;
+    let valid_store_bytes = fs::read(&secret_path).expect("valid store bytes");
+
+    // 1. Unparseable JSON: write_outputs must fail closed and leave the file,
+    //    pointer and old generation untouched.
+    let invalid = b"{ this is not valid json".to_vec();
+    fs::write(&secret_path, &invalid).expect("corrupt store");
+    let mut new_channels = vec![channel(
+        "CCTV-1",
+        candidate(
+            "http://example.invalid/new.m3u8?token=NEWTOKEN",
+            BTreeMap::new(),
+        ),
+    )];
+    let error = write_outputs(
+        &config,
+        "run-new-corrupt",
+        "2027-01-02 00:00:00",
+        &mut new_channels,
+        &[],
+        &[],
+    )
+    .await
+    .expect_err("corrupt secret store must fail closed");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("secret store") && message.contains("refusing to overwrite"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        !message.contains("OLDTOKEN"),
+        "error must not leak secrets: {message}"
+    );
+    assert_eq!(
+        fs::read(&secret_path).expect("store read"),
+        invalid,
+        "corrupt secret store must not be replaced by an empty store"
+    );
+    assert_eq!(load_pointer(&output).unwrap().unwrap().run_id, "run-old");
+    assert!(!output.join("generations").join("run-new-corrupt").exists());
+
+    // 2. Checksum tamper (valid JSON, invalid payload checksum): same
+    //    fail-closed behavior.
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&valid_store_bytes).expect("valid store json");
+    let secret_ref = SecretStore::secret_ref(&old_candidate_id);
+    document["entries"][&secret_ref]["url"] = serde_json::json!("http://evil.invalid/tampered");
+    let tampered = serde_json::to_vec(&document).expect("tampered json");
+    fs::write(&secret_path, &tampered).expect("write tampered store");
+    let mut new_channels = vec![channel(
+        "CCTV-1",
+        candidate(
+            "http://example.invalid/new2.m3u8?token=NEWTOKEN2",
+            BTreeMap::new(),
+        ),
+    )];
+    let error = write_outputs(
+        &config,
+        "run-new-tampered",
+        "2027-01-02 00:00:00",
+        &mut new_channels,
+        &[],
+        &[],
+    )
+    .await
+    .expect_err("checksum-tampered secret store must fail closed");
+    assert!(
+        format!("{error:#}").contains("secret store"),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(
+        fs::read(&secret_path).expect("store read"),
+        tampered,
+        "tampered secret store must not be overwritten"
+    );
+    assert_eq!(load_pointer(&output).unwrap().unwrap().run_id, "run-old");
+
+    // 3. Restore the original valid store: the older generation is still
+    //    rollback-able and still resolves its original secret.
+    fs::write(&secret_path, &valid_store_bytes).expect("restore store");
+    let outcome = rollback_to_generation(&output, "run-old").expect("rollback run-old");
+    assert_eq!(outcome.run_id, "run-old");
+    let catalog = Catalog::load(&output, None).expect("catalog after rollback");
+    assert!(catalog.secret_missing().is_empty());
+    assert_eq!(catalog.channels()[0].candidates[0].url, old_url);
 }

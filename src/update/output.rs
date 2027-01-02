@@ -81,6 +81,19 @@ pub async fn write_outputs(
         .await
         .context("update lock task failed")??;
 
+    // 0. Load the restricted secret store before mutating anything. A missing
+    //    file is the normal first-run case; an existing but unreadable or
+    //    corrupt store must fail closed — replacing it with an empty store
+    //    would silently strip secrets needed to roll back older generations.
+    let runtime_dir = config.effective_runtime_dir();
+    let secret_path = SecretStore::path(&runtime_dir);
+    let mut secrets = SecretStore::load(&secret_path).with_context(|| {
+        format!(
+            "existing secret store {} is unreadable or corrupt; refusing to overwrite it (restore the file or a valid backup and retry)",
+            secret_path.display()
+        )
+    })?;
+
     // 1. Identity registry: opaque, persistent channel ids independent of the
     //    output generation. Never recomputed per update.
     let observations = build_channel_observations(channels);
@@ -95,20 +108,9 @@ pub async fn write_outputs(
     }
 
     // 2. Restricted secret store: raw URLs and headers never enter the
-    //    generation, mirrors, logs or public metadata.
-    let runtime_dir = config.effective_runtime_dir();
-    let secret_path = SecretStore::path(&runtime_dir);
-    let mut secrets = match SecretStore::load(&secret_path) {
-        Ok(store) => store,
-        Err(error) => {
-            warn!(
-                path = %secret_path.display(),
-                error = %format!("{error:#}"),
-                "existing secret store is unreadable; starting a fresh store"
-            );
-            SecretStore::empty()
-        }
-    };
+    //    generation, mirrors, logs or public metadata. The store loaded above
+    //    already validated; upsert this run's candidates while keeping all
+    //    prior entries so rollback of older generations still resolves.
     for channel in channels.iter() {
         for candidate in &channel.candidates {
             let secret_ref = SecretStore::secret_ref(&candidate.id);
