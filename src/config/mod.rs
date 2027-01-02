@@ -16,6 +16,9 @@ use anyhow::{Context, Result, bail};
 use chrono::NaiveTime;
 use chrono_tz::Tz;
 
+use crate::catalog::CatalogLoadOptions;
+use crate::identity::AmbiguousLegacyPolicy;
+
 pub use new_settings::CliOverrides;
 
 /// How the M4 scheduler chooses the next update.
@@ -96,6 +99,47 @@ impl FromStr for TranscodeMode {
     }
 }
 
+/// Gate A playback profile preset.
+///
+/// `TvFast` is the recommended Gate A default (2s segments, 4s steady
+/// hold-back, startup hold-back 0, 30s/60s retention, adaptive reconnect grace
+/// and background FailedIdle recovery). `Compat` restores the pre-Gate-A
+/// default behavior (3s/6s, no same-source retries, 30s blocking playlist wait,
+/// no-cache segment headers, 409 capacity response) for rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HlsProfile {
+    TvFast,
+    Compat,
+}
+
+impl HlsProfile {
+    /// Parses `tv_fast` / `compat` spellings.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "tv_fast" | "gate_a" | "default" | "fast" => Ok(Self::TvFast),
+            "compat" | "legacy" | "legacy_compat" => Ok(Self::Compat),
+            other => bail!("hls_profile must be tv_fast or compat, got {other:?}"),
+        }
+    }
+}
+
+impl fmt::Display for HlsProfile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::TvFast => "tv_fast",
+            Self::Compat => "compat",
+        })
+    }
+}
+
+impl FromStr for HlsProfile {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
 /// Complete runtime settings for the M2 relay.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -104,6 +148,11 @@ pub struct Settings {
     pub config_dir: Option<PathBuf>,
     pub candidates_file: Option<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
+    /// Explicit restricted secret store path (`candidate-secrets.v1.json`).
+    /// Defaults to the generation's `path_hint` / `IPTV_RS_RUNTIME_DIR`.
+    pub secret_store_path: Option<PathBuf>,
+    /// Ambiguous legacy identifier resolution policy (`first` or `reject`).
+    pub ambiguous_legacy_policy: AmbiguousLegacyPolicy,
     pub public_url: Option<String>,
     pub segment_seconds: f64,
     pub holdback_seconds: f64,
@@ -127,6 +176,89 @@ pub struct Settings {
     pub input_realtime: bool,
     pub poll_interval_ms: u64,
     pub startup_timeout_seconds: f64,
+    /// Gate A playback profile preset (tv_fast default, compat rollback).
+    pub hls_profile: HlsProfile,
+    /// Startup hold-back in seconds; 0 publishes the first playlist as soon
+    /// as `startup_min_publishable_segments` validated segments exist.
+    pub startup_holdback_seconds: f64,
+    /// Minimum visible segments before the first playlist is published.
+    pub startup_min_publishable_segments: usize,
+    /// Retention for segments evicted after a failure or source switch.
+    pub failed_session_retention_seconds: f64,
+    /// Persist media/discontinuity sequence state across restarts.
+    pub persist_sequence_state: bool,
+    /// Sequence numbers reserved per write-ahead state update.
+    pub sequence_reservation_block: u64,
+    /// Optional directory for sequence state; defaults to `<runtime>/state`.
+    pub state_dir: Option<PathBuf>,
+    /// Normalize output height tier (720 default, 1080 explicit override).
+    pub normalize_height: u32,
+    /// Normalize output frame rate: `25`, `30000/1001` or `auto`.
+    pub normalize_fps: String,
+    /// Target audio codec label (default aac_low).
+    pub target_audio_codec: String,
+    /// Target audio sample rate in Hz.
+    pub target_audio_rate: u32,
+    /// Target audio channel count.
+    pub target_audio_channels: u8,
+    /// Target audio bitrate in kbps.
+    pub target_audio_bitrate_kbps: u32,
+    /// Validate the first copy segment with TS + deep probes.
+    pub copy_validate_first_segment: bool,
+    /// Maximum accepted copy segment duration in seconds.
+    pub copy_max_segment_seconds: f64,
+    /// Minimum metadata-uniform copy candidates required in auto mode.
+    pub copy_min_verified_candidates: usize,
+    /// Force a discontinuity before the first segment of every new session.
+    pub discontinuity_on_session_start: bool,
+    /// Adaptive reconnect grace lower bound in seconds.
+    pub reconnect_grace_min_seconds: f64,
+    /// Adaptive reconnect grace hard cap in seconds.
+    pub reconnect_grace_max_seconds: f64,
+    /// Startup budget term in the adaptive grace formula.
+    pub reconnect_grace_startup_budget_seconds: f64,
+    /// Same-source runtime recovery total budget in seconds.
+    pub source_recovery_deadline_seconds: f64,
+    /// Same-source fast retries during runtime recovery.
+    pub same_source_retries: usize,
+    /// First same-source retry delay in milliseconds.
+    pub retry_backoff_initial_ms: u64,
+    /// Same-source retry backoff multiplier.
+    pub retry_backoff_multiplier: f64,
+    /// Same-source retry delay cap in milliseconds.
+    pub retry_backoff_max_ms: u64,
+    /// Same-source/FailedIdle symmetric jitter percentage.
+    pub retry_jitter_pct: f64,
+    /// FailedIdle background recovery initial delay in seconds (0 disables).
+    pub failed_idle_retry_initial_seconds: f64,
+    /// FailedIdle background recovery delay cap in seconds.
+    pub failed_idle_retry_max_seconds: f64,
+    /// FailedIdle background recovery jitter percentage.
+    pub failed_idle_retry_jitter_pct: f64,
+    /// Stability window before clearing a source failure streak.
+    pub stable_reset_seconds: f64,
+    /// Maximum HTTP wait for a playlist before returning 503.
+    pub playlist_wait_seconds: f64,
+    /// Upstream connect timeout for ffmpeg/probe in seconds.
+    pub upstream_connect_timeout_seconds: f64,
+    /// Upstream read timeout for ffmpeg/probe in seconds.
+    pub upstream_read_timeout_seconds: f64,
+    /// ffmpeg -rw_timeout value in milliseconds.
+    pub ffmpeg_rw_timeout_ms: u64,
+    /// ffmpeg -probesize in bytes.
+    pub ffmpeg_probesize_bytes: u64,
+    /// ffmpeg -analyzeduration in microseconds.
+    pub ffmpeg_analyzeduration_us: u64,
+    /// Retain this many ffmpeg stderr tail lines per producer.
+    pub error_log_tail_lines: usize,
+    /// Playlist Cache-Control header.
+    pub playlist_cache_control: String,
+    /// Segment Cache-Control header.
+    pub segment_cache_control: String,
+    /// Retry-After seconds for 503 responses.
+    pub retry_after_seconds: u64,
+    /// Return 503 for capacity exhaustion (Gate A); false restores legacy 409.
+    pub capacity_returns_503: bool,
     pub open_update: bool,
     pub update_startup: bool,
     pub update_mode: UpdateMode,
@@ -148,10 +280,14 @@ impl Default for Settings {
             config_dir: None,
             candidates_file: None,
             runtime_dir: None,
+            secret_store_path: None,
+            ambiguous_legacy_policy: AmbiguousLegacyPolicy::First,
             public_url: None,
-            segment_seconds: 3.0,
-            holdback_seconds: 6.0,
-            startup_min_segments: 4,
+            segment_seconds: 2.0,
+            holdback_seconds: 4.0,
+            startup_min_segments: 2,
+            startup_min_publishable_segments: 2,
+            startup_holdback_seconds: 0.0,
             playlist_window_seconds: 60.0,
             idle_seconds: 60.0,
             max_streams: 20,
@@ -162,14 +298,53 @@ impl Default for Settings {
             stall_timeout_seconds: 6.0,
             warmup_seconds: 10.0,
             health_window_seconds: 15.0,
-            segment_retention_seconds: 10.0,
+            segment_retention_seconds: 30.0,
+            failed_session_retention_seconds: 60.0,
+            persist_sequence_state: true,
+            sequence_reservation_block: 128,
+            state_dir: None,
+            normalize_height: 720,
+            normalize_fps: "25".to_string(),
+            target_audio_codec: "aac_low".to_string(),
+            target_audio_rate: 48_000,
+            target_audio_channels: 2,
+            target_audio_bitrate_kbps: 128,
+            copy_validate_first_segment: true,
+            copy_max_segment_seconds: 6.0,
+            copy_min_verified_candidates: 2,
+            discontinuity_on_session_start: true,
+            reconnect_grace_min_seconds: 10.0,
+            reconnect_grace_max_seconds: 20.0,
+            reconnect_grace_startup_budget_seconds: 8.0,
+            source_recovery_deadline_seconds: 12.0,
+            same_source_retries: 3,
+            retry_backoff_initial_ms: 500,
+            retry_backoff_multiplier: 2.0,
+            retry_backoff_max_ms: 4000,
+            retry_jitter_pct: 20.0,
+            failed_idle_retry_initial_seconds: 2.0,
+            failed_idle_retry_max_seconds: 300.0,
+            failed_idle_retry_jitter_pct: 20.0,
+            stable_reset_seconds: 60.0,
+            playlist_wait_seconds: 1.5,
+            upstream_connect_timeout_seconds: 3.0,
+            upstream_read_timeout_seconds: 8.0,
+            ffmpeg_rw_timeout_ms: 8000,
+            ffmpeg_probesize_bytes: 2_097_152,
+            ffmpeg_analyzeduration_us: 1_500_000,
+            error_log_tail_lines: 16,
+            playlist_cache_control: "no-cache, max-age=0, must-revalidate".to_string(),
+            segment_cache_control: "public, max-age=60, immutable".to_string(),
+            retry_after_seconds: 2,
+            capacity_returns_503: true,
             transcode_mode: TranscodeMode::Auto,
             qsv_hw_decode: true,
             ffmpeg_path: PathBuf::from("ffmpeg"),
             ffprobe_path: PathBuf::from("ffprobe"),
             input_realtime: true,
             poll_interval_ms: 100,
-            startup_timeout_seconds: 30.0,
+            startup_timeout_seconds: 20.0,
+            hls_profile: HlsProfile::TvFast,
             open_update: true,
             update_startup: true,
             update_mode: UpdateMode::Interval,
@@ -219,6 +394,58 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Restores the pre-Gate-A default behavior for rollback. Called when
+    /// `hls_profile=compat` is selected before explicit per-key overrides.
+    pub fn apply_compat_profile(&mut self) {
+        self.hls_profile = HlsProfile::Compat;
+        self.segment_seconds = 3.0;
+        self.holdback_seconds = 6.0;
+        self.startup_min_segments = 4;
+        self.startup_min_publishable_segments = 1;
+        self.startup_holdback_seconds = 6.0;
+        self.segment_retention_seconds = 10.0;
+        self.failed_session_retention_seconds = 30.0;
+        self.reconnect_grace_min_seconds = 0.0;
+        self.reconnect_grace_max_seconds = 0.0;
+        self.source_recovery_deadline_seconds = 12.0;
+        self.same_source_retries = 0;
+        self.failed_idle_retry_initial_seconds = 0.0;
+        self.failed_idle_retry_max_seconds = 0.0;
+        self.stable_reset_seconds = 60.0;
+        self.playlist_wait_seconds = 30.0;
+        self.startup_timeout_seconds = 30.0;
+        self.copy_min_verified_candidates = 1;
+        self.discontinuity_on_session_start = false;
+        self.playlist_cache_control = "no-cache".to_string();
+        self.segment_cache_control = "no-cache".to_string();
+        self.capacity_returns_503 = false;
+    }
+
+    /// Applies the tv_fast preset (used by tests and explicit profile reset).
+    pub fn apply_tv_fast_profile(&mut self) {
+        self.hls_profile = HlsProfile::TvFast;
+        self.segment_seconds = 2.0;
+        self.holdback_seconds = 4.0;
+        self.startup_min_segments = 2;
+        self.startup_min_publishable_segments = 2;
+        self.startup_holdback_seconds = 0.0;
+        self.segment_retention_seconds = 30.0;
+        self.failed_session_retention_seconds = 60.0;
+        self.reconnect_grace_min_seconds = 10.0;
+        self.reconnect_grace_max_seconds = 20.0;
+        self.source_recovery_deadline_seconds = 12.0;
+        self.same_source_retries = 3;
+        self.failed_idle_retry_initial_seconds = 2.0;
+        self.failed_idle_retry_max_seconds = 300.0;
+        self.playlist_wait_seconds = 1.5;
+        self.startup_timeout_seconds = 20.0;
+        self.copy_min_verified_candidates = 2;
+        self.discontinuity_on_session_start = true;
+        self.playlist_cache_control = "no-cache, max-age=0, must-revalidate".to_string();
+        self.segment_cache_control = "public, max-age=60, immutable".to_string();
+        self.capacity_returns_503 = true;
+    }
+
     /// Validates cross-field constraints once, before the server starts.
     pub fn validate(&self) -> Result<()> {
         let positive = [
@@ -249,6 +476,147 @@ impl Settings {
         }
         if !self.segment_retention_seconds.is_finite() || self.segment_retention_seconds < 0.0 {
             bail!("segment_retention_seconds must be a non-negative finite number");
+        }
+        if !self.failed_session_retention_seconds.is_finite()
+            || self.failed_session_retention_seconds < 0.0
+        {
+            bail!("failed_session_retention_seconds must be a non-negative finite number");
+        }
+        if self.failed_session_retention_seconds < self.segment_retention_seconds {
+            bail!(
+                "failed_session_retention_seconds ({}) must be >= segment_retention_seconds ({})",
+                self.failed_session_retention_seconds,
+                self.segment_retention_seconds
+            );
+        }
+        if !self.startup_holdback_seconds.is_finite() || self.startup_holdback_seconds < 0.0 {
+            bail!("startup_holdback_seconds must be a non-negative finite number");
+        }
+        if self.startup_min_publishable_segments == 0 {
+            bail!("startup_min_publishable_segments must be at least 1");
+        }
+        if self.sequence_reservation_block == 0 {
+            bail!("sequence_reservation_block must be at least 1");
+        }
+        if self.normalize_height != 720 && self.normalize_height != 1080 {
+            bail!(
+                "normalize_height must be 720 or 1080, got {}",
+                self.normalize_height
+            );
+        }
+        if !matches!(
+            self.normalize_fps.trim().to_ascii_lowercase().as_str(),
+            "25" | "30000/1001" | "29.97" | "auto"
+        ) {
+            bail!(
+                "normalize_fps must be 25, 30000/1001 or auto, got {:?}",
+                self.normalize_fps
+            );
+        }
+        if self.target_audio_codec.trim().is_empty() {
+            bail!("target_audio_codec must not be empty");
+        }
+        if self.target_audio_rate == 0 {
+            bail!("target_audio_rate must be positive");
+        }
+        if self.target_audio_channels == 0 || self.target_audio_channels > 8 {
+            bail!("target_audio_channels must be between 1 and 8");
+        }
+        if self.target_audio_bitrate_kbps == 0 {
+            bail!("target_audio_bitrate_kbps must be positive");
+        }
+        if !self.copy_max_segment_seconds.is_finite() || self.copy_max_segment_seconds <= 0.0 {
+            bail!("copy_max_segment_seconds must be a positive finite number");
+        }
+        if self.copy_min_verified_candidates == 0 {
+            bail!("copy_min_verified_candidates must be at least 1");
+        }
+        if !self.reconnect_grace_min_seconds.is_finite() || self.reconnect_grace_min_seconds < 0.0 {
+            bail!("reconnect_grace_min_seconds must be a non-negative finite number");
+        }
+        if !self.reconnect_grace_max_seconds.is_finite() || self.reconnect_grace_max_seconds < 0.0 {
+            bail!("reconnect_grace_max_seconds must be a non-negative finite number");
+        }
+        if self.reconnect_grace_min_seconds > self.reconnect_grace_max_seconds {
+            bail!(
+                "reconnect_grace_min_seconds ({}) must be <= reconnect_grace_max_seconds ({})",
+                self.reconnect_grace_min_seconds,
+                self.reconnect_grace_max_seconds
+            );
+        }
+        if !self.reconnect_grace_startup_budget_seconds.is_finite()
+            || self.reconnect_grace_startup_budget_seconds < 0.0
+        {
+            bail!("reconnect_grace_startup_budget_seconds must be a non-negative finite number");
+        }
+        if !self.source_recovery_deadline_seconds.is_finite()
+            || self.source_recovery_deadline_seconds <= 0.0
+        {
+            bail!("source_recovery_deadline_seconds must be a positive finite number");
+        }
+        if self.retry_backoff_initial_ms == 0 {
+            bail!("retry_backoff_initial_ms must be positive");
+        }
+        if !self.retry_backoff_multiplier.is_finite() || self.retry_backoff_multiplier < 1.0 {
+            bail!("retry_backoff_multiplier must be >= 1.0");
+        }
+        if self.retry_backoff_max_ms < self.retry_backoff_initial_ms {
+            bail!("retry_backoff_max_ms must be >= retry_backoff_initial_ms");
+        }
+        if !(0.0..=100.0).contains(&self.retry_jitter_pct) || !self.retry_jitter_pct.is_finite() {
+            bail!("retry_jitter_pct must be between 0 and 100");
+        }
+        if self.failed_idle_retry_initial_seconds < 0.0
+            || !self.failed_idle_retry_initial_seconds.is_finite()
+        {
+            bail!("failed_idle_retry_initial_seconds must be a non-negative finite number");
+        }
+        if self.failed_idle_retry_max_seconds < self.failed_idle_retry_initial_seconds
+            || !self.failed_idle_retry_max_seconds.is_finite()
+        {
+            bail!("failed_idle_retry_max_seconds must be >= failed_idle_retry_initial_seconds");
+        }
+        if !(0.0..=100.0).contains(&self.failed_idle_retry_jitter_pct)
+            || !self.failed_idle_retry_jitter_pct.is_finite()
+        {
+            bail!("failed_idle_retry_jitter_pct must be between 0 and 100");
+        }
+        if !self.stable_reset_seconds.is_finite() || self.stable_reset_seconds <= 0.0 {
+            bail!("stable_reset_seconds must be a positive finite number");
+        }
+        if !self.playlist_wait_seconds.is_finite() || self.playlist_wait_seconds < 0.0 {
+            bail!("playlist_wait_seconds must be a non-negative finite number");
+        }
+        if !self.upstream_connect_timeout_seconds.is_finite()
+            || self.upstream_connect_timeout_seconds <= 0.0
+        {
+            bail!("upstream_connect_timeout_seconds must be a positive finite number");
+        }
+        if !self.upstream_read_timeout_seconds.is_finite()
+            || self.upstream_read_timeout_seconds <= 0.0
+        {
+            bail!("upstream_read_timeout_seconds must be a positive finite number");
+        }
+        if self.ffmpeg_rw_timeout_ms == 0 {
+            bail!("ffmpeg_rw_timeout_ms must be positive");
+        }
+        if self.ffmpeg_probesize_bytes == 0 {
+            bail!("ffmpeg_probesize_bytes must be positive");
+        }
+        if self.ffmpeg_analyzeduration_us == 0 {
+            bail!("ffmpeg_analyzeduration_us must be positive");
+        }
+        if self.error_log_tail_lines == 0 {
+            bail!("error_log_tail_lines must be positive");
+        }
+        if self.playlist_cache_control.trim().is_empty() {
+            bail!("playlist_cache_control must not be empty");
+        }
+        if self.segment_cache_control.trim().is_empty() {
+            bail!("segment_cache_control must not be empty");
+        }
+        if self.retry_after_seconds == 0 {
+            bail!("retry_after_seconds must be at least 1");
         }
         if self.startup_min_segments == 0 {
             bail!("startup_min_segments must be at least 1");
@@ -295,6 +663,14 @@ impl Settings {
         })
     }
 
+    /// Returns the catalog load options derived from the serve settings.
+    pub fn catalog_load_options(&self) -> CatalogLoadOptions {
+        CatalogLoadOptions {
+            ambiguous_legacy_policy: self.ambiguous_legacy_policy,
+            secret_store_path: self.secret_store_path.clone(),
+        }
+    }
+
     /// Returns the configured runtime directory or a unique temporary path.
     pub fn effective_runtime_dir(&self) -> PathBuf {
         self.runtime_dir.clone().unwrap_or_else(|| {
@@ -312,7 +688,11 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{CliOverrides, Settings, TranscodeMode};
+    use std::path::{Path, PathBuf};
+
+    use crate::identity::AmbiguousLegacyPolicy;
+
+    use super::{CliOverrides, HlsProfile, Settings, TranscodeMode};
 
     #[test]
     fn loads_toml_ini_env_and_cli_in_precedence_order() {
@@ -440,11 +820,14 @@ mod tests {
         assert!(error.contains("[Settings]"), "unexpected error: {error}");
     }
     #[test]
-    fn defaults_match_m2_design() {
+    fn defaults_match_gate_a_tv_fast_profile() {
         let settings = Settings::default();
-        assert!((settings.segment_seconds - 3.0).abs() < f64::EPSILON);
-        assert!((settings.holdback_seconds - 6.0).abs() < f64::EPSILON);
-        assert_eq!(settings.startup_min_segments, 4);
+        assert_eq!(settings.hls_profile, HlsProfile::TvFast);
+        assert!((settings.segment_seconds - 2.0).abs() < f64::EPSILON);
+        assert!((settings.holdback_seconds - 4.0).abs() < f64::EPSILON);
+        assert_eq!(settings.startup_min_segments, 2);
+        assert_eq!(settings.startup_min_publishable_segments, 2);
+        assert!((settings.startup_holdback_seconds).abs() < f64::EPSILON);
         assert!((settings.playlist_window_seconds - 60.0).abs() < f64::EPSILON);
         assert!((settings.idle_seconds - 60.0).abs() < f64::EPSILON);
         assert_eq!(settings.max_streams, 20);
@@ -453,5 +836,206 @@ mod tests {
         assert!((settings.first_segment_timeout_seconds - 8.0).abs() < f64::EPSILON);
         assert!((settings.stall_timeout_seconds - 6.0).abs() < f64::EPSILON);
         assert!((settings.warmup_seconds - 10.0).abs() < f64::EPSILON);
+        assert!((settings.segment_retention_seconds - 30.0).abs() < f64::EPSILON);
+        assert!((settings.failed_session_retention_seconds - 60.0).abs() < f64::EPSILON);
+        assert!(settings.persist_sequence_state);
+        assert_eq!(settings.sequence_reservation_block, 128);
+        assert_eq!(settings.normalize_height, 720);
+        assert_eq!(settings.normalize_fps, "25");
+        assert_eq!(settings.copy_min_verified_candidates, 2);
+        assert!((settings.reconnect_grace_min_seconds - 10.0).abs() < f64::EPSILON);
+        assert!((settings.reconnect_grace_max_seconds - 20.0).abs() < f64::EPSILON);
+        assert!((settings.source_recovery_deadline_seconds - 12.0).abs() < f64::EPSILON);
+        assert_eq!(settings.same_source_retries, 3);
+        assert_eq!(settings.retry_backoff_initial_ms, 500);
+        assert!((settings.failed_idle_retry_initial_seconds - 2.0).abs() < f64::EPSILON);
+        assert!((settings.failed_idle_retry_max_seconds - 300.0).abs() < f64::EPSILON);
+        assert!((settings.playlist_wait_seconds - 1.5).abs() < f64::EPSILON);
+        assert_eq!(settings.retry_after_seconds, 2);
+        assert!(settings.capacity_returns_503);
+        assert_eq!(
+            settings.playlist_cache_control,
+            "no-cache, max-age=0, must-revalidate"
+        );
+        assert_eq!(
+            settings.segment_cache_control,
+            "public, max-age=60, immutable"
+        );
+    }
+
+    #[test]
+    fn compat_profile_restores_legacy_defaults() {
+        let mut settings = Settings::default();
+        settings.apply_compat_profile();
+        assert_eq!(settings.hls_profile, HlsProfile::Compat);
+        assert!((settings.segment_seconds - 3.0).abs() < f64::EPSILON);
+        assert!((settings.holdback_seconds - 6.0).abs() < f64::EPSILON);
+        assert_eq!(settings.startup_min_segments, 4);
+        assert_eq!(settings.startup_min_publishable_segments, 1);
+        assert!((settings.segment_retention_seconds - 10.0).abs() < f64::EPSILON);
+        assert!((settings.failed_session_retention_seconds - 30.0).abs() < f64::EPSILON);
+        assert_eq!(settings.same_source_retries, 0);
+        assert!((settings.failed_idle_retry_initial_seconds).abs() < f64::EPSILON);
+        assert!((settings.playlist_wait_seconds - 30.0).abs() < f64::EPSILON);
+        assert_eq!(settings.playlist_cache_control, "no-cache");
+        assert_eq!(settings.segment_cache_control, "no-cache");
+        assert!(!settings.capacity_returns_503);
+        settings.validate().expect("compat profile must validate");
+    }
+
+    #[test]
+    fn parses_gate_a_toml_and_compat_ini() {
+        let directory = tempdir().expect("temp dir must be created");
+        fs::write(
+            directory.path().join("iptv-rs.toml"),
+            "[hls]\nprofile = \"tv_fast\"\nnormalize_height = 1080\nnormalize_fps = \"30000/1001\"\n\
+             startup_min_publishable_segments = 2\nstartup_holdback_seconds = 0.0\n\
+             failed_session_retention_seconds = 90.0\nsequence_reservation_block = 256\n\
+             copy_min_verified_candidates = 2\ncopy_max_segment_seconds = 7.5\n\
+             same_source_retries = 3\nfailed_idle_retry_initial_seconds = 2.0\n\
+             failed_idle_retry_max_seconds = 300.0\nplaylist_wait_seconds = 1.5\n\
+             reconnect_grace_min_seconds = 10.0\nreconnect_grace_max_seconds = 20.0\n\
+             [runtime]\nffmpeg_rw_timeout_ms = 8000\nffmpeg_probesize_bytes = 2097152\n",
+        )
+        .expect("gate a toml");
+        let settings = Settings::load(CliOverrides {
+            config_dir: Some(directory.path().to_path_buf()),
+            output_dir: Some(directory.path().join("out")),
+            ..CliOverrides::default()
+        })
+        .expect("gate a toml must load");
+        assert_eq!(settings.normalize_height, 1080);
+        assert_eq!(settings.normalize_fps, "30000/1001");
+        assert_eq!(settings.sequence_reservation_block, 256);
+        assert!((settings.copy_max_segment_seconds - 7.5).abs() < f64::EPSILON);
+        assert_eq!(settings.ffmpeg_rw_timeout_ms, 8000);
+        assert_eq!(settings.ffmpeg_probesize_bytes, 2_097_152);
+
+        let compat_dir = tempdir().expect("compat temp dir");
+        fs::write(
+            compat_dir.path().join("config.ini"),
+            "[Settings]\nhls_profile = compat\nsame_source_retries = 1\nsegment_seconds = 2.5\n",
+        )
+        .expect("compat ini");
+        let compat = Settings::load(CliOverrides {
+            config_dir: Some(compat_dir.path().to_path_buf()),
+            output_dir: Some(compat_dir.path().join("out")),
+            ..CliOverrides::default()
+        })
+        .expect("compat ini must load");
+        assert_eq!(compat.hls_profile, HlsProfile::Compat);
+        // Explicit keys override the compat preset even in the same INI file.
+        assert_eq!(compat.same_source_retries, 1);
+        assert!((compat.segment_seconds - 2.5).abs() < f64::EPSILON);
+        // Unspecified knobs keep the legacy compat defaults.
+        assert!((compat.holdback_seconds - 6.0).abs() < f64::EPSILON);
+        assert_eq!(compat.startup_min_segments, 4);
+        assert_eq!(compat.playlist_cache_control, "no-cache");
+    }
+
+    #[test]
+    fn validates_gate_a_knobs() {
+        assert!(
+            Settings {
+                normalize_height: 480,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Settings {
+                normalize_fps: "60".to_string(),
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Settings {
+                failed_session_retention_seconds: 5.0,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Settings {
+                retry_jitter_pct: 150.0,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Settings {
+                reconnect_grace_min_seconds: 25.0,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Settings {
+                copy_min_verified_candidates: 0,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    #[test]
+    fn ambiguous_policy_and_secret_store_load_from_toml_ini_and_cli() {
+        let directory = tempdir().expect("temp dir must be created");
+        fs::write(
+            directory.path().join("iptv-rs.toml"),
+            "[hls]\nambiguous_legacy_policy = \"reject\"\n\
+             [runtime]\nsecret_store_path = \"/run/secrets/iptv-rs/candidate-secrets.v1.json\"\n",
+        )
+        .expect("toml fixture must be written");
+        fs::write(
+            directory.path().join("config.ini"),
+            "[Settings]\nambiguous_legacy_policy = first\n",
+        )
+        .expect("ini fixture must be written");
+
+        // config.ini overrides iptv-rs.toml; runtime.secret_store_path from TOML
+        // remains unless overridden.
+        let settings = Settings::load(CliOverrides {
+            config_dir: Some(directory.path().to_path_buf()),
+            ..CliOverrides::default()
+        })
+        .expect("settings");
+        assert_eq!(
+            settings.ambiguous_legacy_policy,
+            AmbiguousLegacyPolicy::First
+        );
+        assert_eq!(
+            settings.secret_store_path.as_deref(),
+            Some(Path::new("/run/secrets/iptv-rs/candidate-secrets.v1.json"))
+        );
+        let options = settings.catalog_load_options();
+        assert_eq!(
+            options.ambiguous_legacy_policy,
+            AmbiguousLegacyPolicy::First
+        );
+        assert_eq!(options.secret_store_path, settings.secret_store_path);
+
+        // CLI overrides both files.
+        let settings = Settings::load(CliOverrides {
+            config_dir: Some(directory.path().to_path_buf()),
+            ambiguous_legacy_policy: Some(AmbiguousLegacyPolicy::Reject),
+            secret_store_path: Some(PathBuf::from("/tmp/override-secrets.json")),
+            ..CliOverrides::default()
+        })
+        .expect("settings with cli overrides");
+        assert_eq!(
+            settings.ambiguous_legacy_policy,
+            AmbiguousLegacyPolicy::Reject
+        );
+        assert_eq!(
+            settings.secret_store_path,
+            Some(PathBuf::from("/tmp/override-secrets.json"))
+        );
     }
 }

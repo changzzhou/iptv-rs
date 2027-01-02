@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="iptv-rs Gate A 独立 H5/HLS 播放与清单观测验证页">
+  <title>Gate A HLS 独立播放验证页</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="styles.css">
+  <script src="vendor/hls.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-title">
+        <p class="eyebrow">Gate A · 独立验证客户端</p>
+        <h1>HLS 播放与清单观测</h1>
+      </div>
+      <div class="topbar-badges" aria-label="工具定位">
+        <span class="pill">仅请求公开 HLS URL</span>
+        <span class="pill pill-muted">不替代真实电视验收</span>
+      </div>
+    </header>
+
+    <main>
+      <section class="panel source-panel" aria-labelledby="source-title">
+        <div class="panel-heading">
+          <h2 id="source-title">播放源</h2>
+          <span class="engine-badge" id="engine-badge">引擎：待检测</span>
+        </div>
+        <form id="source-form" novalidate>
+          <label for="stream-url">HLS m3u8 URL</label>
+          <div class="source-row">
+            <input
+              id="stream-url"
+              name="stream-url"
+              type="text"
+              inputmode="url"
+              autocomplete="off"
+              autocapitalize="off"
+              autocorrect="off"
+              spellcheck="false"
+              placeholder="http://home.lan:28000/hls/&lt;channel_id&gt;.m3u8"
+              aria-describedby="url-help"
+              required
+            >
+            <button id="btn-play" class="btn btn-primary" type="submit">播放 / 连接</button>
+          </div>
+          <p id="url-help" class="help-text">URL 只保留在当前页面内存，不写入 localStorage、控制台或第三方服务。页面只请求该 HLS 地址及其清单引用的播放资源；请勿把含 token 的地址放进页面 URL、书签或截图。</p>
+        </form>
+        <div class="actions" role="group" aria-label="播放控制">
+          <button id="btn-pause" class="btn" type="button">暂停</button>
+          <button id="btn-reload" class="btn" type="button">重载清单</button>
+          <button id="btn-disconnect" class="btn btn-danger-ghost" type="button">断开</button>
+          <button id="btn-reconnect" class="btn" type="button">重连</button>
+        </div>
+      </section>
+
+      <div class="workspace">
+        <section class="panel video-panel" aria-labelledby="video-title">
+          <div class="panel-heading">
+            <h2 id="video-title">画面</h2>
+            <span class="video-status-chip" id="video-status-chip" data-state="idle" role="status" aria-live="polite">未开始</span>
+          </div>
+          <div class="video-frame">
+            <video id="video" controls playsinline preload="metadata" crossorigin="anonymous" referrerpolicy="no-referrer" aria-label="HLS 播放画面"></video>
+            <div class="video-empty" id="video-empty" aria-hidden="true">
+              <strong>等待播放源</strong>
+              <span>输入 m3u8 地址并点击“播放 / 连接”</span>
+            </div>
+          </div>
+          <p class="video-footnote">首帧耗时从发起播放/重连开始计到首个渲染帧；不支持 requestVideoFrameCallback 的浏览器以 playing/timeupdate 近似。缓冲秒数按当前播放位置所在连续缓冲区间计算。</p>
+        </section>
+
+        <section class="panel metrics-panel" aria-labelledby="metrics-title">
+          <div class="panel-heading">
+            <h2 id="metrics-title">验证指标</h2>
+            <span class="metrics-time" id="metrics-updated">—</span>
+          </div>
+
+          <div class="metric-grid">
+            <article class="metric-card metric-wide">
+              <span class="metric-label">播放状态</span>
+              <strong class="metric-value" id="playback-state" aria-live="polite">未开始</strong>
+              <span class="metric-hint" id="playback-state-hint">等待输入 HLS 地址</span>
+            </article>
+
+            <article class="metric-card">
+              <span class="metric-label">首帧耗时</span>
+              <strong class="metric-value" id="first-frame">—</strong>
+              <span class="metric-hint" id="first-frame-hint">尚未测量</span>
+            </article>
+
+            <article class="metric-card">
+              <span class="metric-label">当前缓冲</span>
+              <strong class="metric-value" id="buffer-seconds">0.0 s</strong>
+              <span class="metric-hint" id="buffer-seconds-hint">当前位置之后</span>
+            </article>
+
+            <article class="metric-card">
+              <span class="metric-label">分辨率</span>
+              <strong class="metric-value" id="resolution">—</strong>
+              <span class="metric-hint" id="resolution-hint">video 或当前档位</span>
+            </article>
+
+            <article class="metric-card">
+              <span class="metric-label">码率</span>
+              <strong class="metric-value" id="bitrate">—</strong>
+              <span class="metric-hint" id="bitrate-hint">清单/档位声明值</span>
+            </article>
+
+            <article class="metric-card">
+              <span class="metric-label">MEDIA SEQUENCE</span>
+              <strong class="metric-value" id="media-sequence">—</strong>
+              <span class="metric-hint" id="media-sequence-hint">等待清单观测</span>
+            </article>
+
+            <article class="metric-card">
+              <span class="metric-label">重连次数</span>
+              <strong class="metric-value" id="reconnect-count">0</strong>
+              <span class="metric-hint" id="reconnect-hint">自动或手动重连</span>
+            </article>
+
+            <article class="metric-card metric-wide">
+              <span class="metric-label">EXT-X-DISCONTINUITY</span>
+              <strong class="metric-value" id="discontinuity-count">窗口 0 · 累计 0</strong>
+              <span class="metric-hint" id="discontinuity-hint">尚未观察到标记</span>
+            </article>
+
+            <article class="metric-card metric-wide">
+              <span class="metric-label">清单观测（fetch no-store）</span>
+              <strong class="metric-value" id="manifest-observation">尚未抓取</strong>
+              <span class="metric-hint" id="manifest-observation-hint">连续 3 次有效 HTTP 200 后才标为稳定观测</span>
+            </article>
+
+            <article class="error-box" id="error-box" role="alert" aria-live="assertive">
+              <div class="error-heading">
+                <span class="error-dot" aria-hidden="true"></span>
+                <strong id="error-title">暂无错误</strong>
+              </div>
+              <p id="error-detail">等待播放与清单观测。</p>
+              <p id="retry-detail" class="retry-detail"></p>
+            </article>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <p>独立验证定位：本页只用于浏览器可播性、HLS media sequence、EXT-X-DISCONTINUITY、503/429 Retry-After 退避与重连观测，不等同于真实电视、机顶盒或运营商 App 验收。</p>
+    </footer>
+  </div>
+
+  <noscript>
+    <p class="noscript">本页需要启用 JavaScript 才能运行 HLS 播放验证。</p>
+  </noscript>
+</body>
+</html>

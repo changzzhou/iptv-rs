@@ -1,7 +1,9 @@
 # 28000 生产切换（2026-12-30 切换）：iptv-rs 替代旧 iptv-api 容器。
 # - 输出目录沿用旧路径 /vol2/1000/docker/jellyfin/iptv-api/output（Jellyfin Live TV 的 EPG 路径指向这里）
 # - 旧 iptv-api 容器停止但保留（restart=no）+ 切换前 output 备份在 /vol2/1000/docker/iptv-rs/output-backup-20261230-0732
-# - 切换前已手工预跑一轮 update；IPTV_RS_UPDATE_STARTUP=false 避免启动立刻再跑一轮全量更新；调度器仍按 update_interval 运行
+# - Gate A：serve 只读挂载受限 secret store（/run/secrets/iptv-rs:ro）；
+#   `update` 由独立 one-shot 服务（profile=update）写入同一个 secret 目录与 output/generations。
+#   serve 的进程内调度器用 IPTV_RS_OPEN_UPDATE=false 关闭，避免只读 secret 挂载被写。
 services:
   iptv-rs:
     image: iptv-rs:m8
@@ -18,17 +20,24 @@ services:
       - /vol2/1000/docker/jellyfin/iptv-api/config:/config:ro
       - /vol2/1000/docker/jellyfin/iptv-api/output:/output
       - /vol2/1000/docker/iptv-rs/runtime-prod:/runtime
+      # Gate A 受限 secret store（candidate-secrets.v1.json, 0600）；serve 只读
+      - /vol2/1000/docker/iptv-rs/secrets-prod:/run/secrets/iptv-rs:ro
     environment:
       TZ: Asia/Shanghai
       PUBLIC_URL: http://home.lan:28000
       IPTV_RS_RUNTIME_DIR: /runtime
+      IPTV_RS_SECRET_STORE_PATH: /run/secrets/iptv-rs/candidate-secrets.v1.json
       IPTV_RS_FFMPEG_PATH: /usr/bin/ffmpeg
       IPTV_RS_FFPROBE_PATH: /usr/bin/ffprobe
+      # serve 不写 output/secrets；update 由 iptv-rs-update 服务或宿主机定时任务执行
+      IPTV_RS_OPEN_UPDATE: "false"
       IPTV_RS_UPDATE_STARTUP: "false"
       # m7: 按频道自动 copy/normalize；normalize 走 QSV 硬解+硬编（10bit 等自动回退）
       IPTV_RS_TRANSCODE_MODE: auto
       # 台标：手机 App 不加载本地 http logo，回到老 Python 的外网 fanmingming https 台标（CCTV-1→CCTV1 映射在 iptv-rs 里做）
       IPTV_RS_LOGO_LEGACY_EXTERNAL: "true"
+      # 歧义 legacy URL 策略：first（默认，兼容旧缓存）或 reject（410 + 迁移提示）
+      IPTV_RS_AMBIGUOUS_LEGACY_POLICY: first
     command:
       - serve
       - --output-dir
@@ -47,6 +56,34 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
+    networks:
+      - iptv-v6
+
+  # One-shot update：`docker compose -f deploy/compose.28000.yml run --rm iptv-rs-update`
+  # 可写 runtime=secrets 挂载（IPTV_RS_RUNTIME_DIR 指向共享 secret 目录），并写 output/generations。
+  iptv-rs-update:
+    image: iptv-rs:m8
+    container_name: iptv-rs-update
+    restart: "no"
+    profiles:
+      - update
+    volumes:
+      - /vol2/1000/docker/jellyfin/iptv-api/config:/config:ro
+      - /vol2/1000/docker/jellyfin/iptv-api/output:/output
+      - /vol2/1000/docker/iptv-rs/secrets-prod:/run/secrets/iptv-rs
+    environment:
+      TZ: Asia/Shanghai
+      PUBLIC_URL: http://home.lan:28000
+      # update 把 candidate-secrets.v1.json 写到这里；generation 记录相对 path_hint
+      IPTV_RS_RUNTIME_DIR: /run/secrets/iptv-rs
+    command:
+      - update
+      - --config-dir
+      - /config
+      - --output-dir
+      - /output
+      - --mode
+      - full
     networks:
       - iptv-v6
 

@@ -300,14 +300,20 @@ pub async fn build_epg_document(
                 }
                 Err(error) => {
                     status.sources_failed += 1;
-                    status.errors.push(format!("{}: {error:#}", source.url));
-                    warn!(url = %source.url, %error, "EPG source parse failed");
+                    status.errors.push(crate::secrets::redact_text(&format!(
+                        "{}: {error:#}",
+                        crate::secrets::display_url(&source.url)
+                    )));
+                    warn!(url = %crate::secrets::display_url(&source.url), %error, "EPG source parse failed");
                 }
             },
             Err(error) => {
                 status.sources_failed += 1;
-                status.errors.push(format!("{}: {error:#}", source.url));
-                warn!(url = %source.url, %error, "EPG source fetch failed");
+                status.errors.push(crate::secrets::redact_text(&format!(
+                    "{}: {error:#}",
+                    crate::secrets::display_url(&source.url)
+                )));
+                warn!(url = %crate::secrets::display_url(&source.url), %error, "EPG source fetch failed");
             }
         }
     }

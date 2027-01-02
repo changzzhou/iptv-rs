@@ -279,7 +279,7 @@ async fn execute_update(config: &UpdateConfig, run_id: &str) -> Result<UpdateRep
             config,
             run_id,
             &timestamp_display,
-            &template_index.channels,
+            &mut template_index.channels,
             &unmatched,
             &raw_subscriptions,
         )
@@ -325,11 +325,16 @@ impl TemplateIndex {
         let primary = alias.get_primary(raw_name);
         let primary_normalized = format_name(&primary);
         let raw_normalized = format_name(raw_name);
+        // Prefer an exact template-name match before falling back to the
+        // display alias primary. When a template keeps two channels that the
+        // user alias table would otherwise merge (for example 凤凰卫视 and
+        // 凤凰中文), an entry named after 凤凰卫视 must stay with its own
+        // channel instead of being routed into the alias target.
         let keys = [
-            primary.as_str(),
-            primary_normalized.as_str(),
             raw_name.trim(),
             raw_normalized.as_str(),
+            primary.as_str(),
+            primary_normalized.as_str(),
         ];
 
         if let Some(group) = group {
@@ -374,6 +379,7 @@ fn build_template_index(
         }
         let channel = ChannelPlan {
             key,
+            channel_id: None,
             category: entry.category.clone(),
             name: entry.name.clone(),
             primary: primary.clone(),
@@ -575,7 +581,7 @@ async fn fetch_subscriptions(
                 body,
             }),
             Err(error) => {
-                warn!(url = %source.url, %error, "subscription fetch failed");
+                warn!(url = %crate::secrets::display_url(&source.url), error = %crate::secrets::redact_text(&format!("{error:#}")), "subscription fetch failed");
             }
         }
     }

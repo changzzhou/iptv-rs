@@ -1,15 +1,23 @@
 //! Atomic result output, compatibility M3U generation and run logs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use chrono::{SecondsFormat, Utc};
+use serde::Serialize;
 use serde_json::{Value, json};
+use tracing::warn;
 
-use crate::domain::source::{SourceMetadata, SourceOrigin};
+use crate::domain::source::{
+    CANDIDATE_POOL_SCHEMA, CandidatePool, CandidateRecord, ChannelCandidatePool, SourceMetadata,
+    SourceOrigin,
+};
+use crate::generation::{GenerationArtifacts, GenerationDraft, GenerationFile, commit_generation};
+use crate::identity::{ChannelObservation, IdentityRegistry};
 use crate::logo::detect_local_logo;
+use crate::secrets::{SecretEntry, SecretStore, display_url, source_fingerprint, url_hash};
 
 use super::config::{IpFamily, UpdateConfig};
 use super::model::{
@@ -34,12 +42,22 @@ pub struct OutputSummary {
     pub hls_urls: usize,
 }
 
-/// Writes every result, HLS, log and reload marker file atomically.
+/// Writes every generation artifact, mirrors legacy outputs and then writes
+/// redacted run logs.
+///
+/// Ordering:
+/// 1. resolve channel identities (identity registry, outside the generation);
+/// 2. write raw URLs/headers to the restricted secret store (mode 0600,
+///    outside the generation);
+/// 3. render generation files (`result.*` carry `{{secret:...}}` placeholders);
+/// 4. commit the immutable generation: fsync -> rename -> pointer -> mirror
+///    (expanding secrets) -> `catalog.reload` -> self-check -> prune;
+/// 5. write redacted diagnostics under `log/`.
 pub async fn write_outputs(
     config: &UpdateConfig,
     run_id: &str,
     timestamp_display: &str,
-    channels: &[ChannelPlan],
+    channels: &mut [ChannelPlan],
     unmatched: &[UnmatchedEntry],
     raw_subscriptions: &[RawSubscription],
 ) -> Result<OutputSummary> {
@@ -52,19 +70,83 @@ pub async fn write_outputs(
             )
         })?;
 
-    let result_txt = render_result_txt(channels, config, Some(timestamp_display), false, None);
-    let hls_txt = render_result_txt(channels, config, Some(timestamp_display), true, None);
-    let result_m3u = render_m3u(channels, config, false, None);
-    let hls_m3u = render_m3u(channels, config, true, None);
+    // 1. Identity registry: opaque, persistent channel ids independent of the
+    //    output generation. Never recomputed per update.
+    let observations = build_channel_observations(channels);
+    let identity_result = IdentityRegistry::apply_update(&config.output_dir, &observations)?;
+    for warning in &identity_result.warnings {
+        warn!(%warning, "identity registry requires owner confirmation");
+    }
+    for channel in channels.iter_mut() {
+        channel.channel_id = identity_result
+            .channel_id_for(channel.key.as_str())
+            .map(ToOwned::to_owned);
+    }
 
-    write_atomic(&config.output_dir.join("result.txt"), result_txt.as_bytes()).await?;
+    // 2. Restricted secret store: raw URLs and headers never enter the
+    //    generation, mirrors, logs or public metadata.
+    let runtime_dir = config.effective_runtime_dir();
+    let secret_path = SecretStore::path(&runtime_dir);
+    let mut secrets = match SecretStore::load(&secret_path) {
+        Ok(store) => store,
+        Err(error) => {
+            warn!(
+                path = %secret_path.display(),
+                error = %format!("{error:#}"),
+                "existing secret store is unreadable; starting a fresh store"
+            );
+            SecretStore::empty()
+        }
+    };
+    for channel in channels.iter() {
+        for candidate in &channel.candidates {
+            let secret_ref = SecretStore::secret_ref(&candidate.id);
+            secrets.upsert(
+                &secret_ref,
+                SecretEntry {
+                    channel_key: channel.key.as_str().to_string(),
+                    candidate_id: candidate.id.clone(),
+                    url: candidate.url.clone(),
+                    headers: candidate.headers.clone(),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                },
+            );
+        }
+    }
+    let secret_hint = crate::generation::relative_path(&config.output_dir, &secret_path);
+    let secret_meta = secrets.save_atomic(&secret_path, &secret_hint)?;
+
+    // 3. Render generation files. Result playlists contain placeholders so
+    //    the immutable generation never carries plaintext tokens; hls.* only
+    //    lists relay URLs.
+    let mut files: Vec<GenerationFile> = Vec::new();
+    let mut artifacts = GenerationArtifacts::default();
+
+    let result_txt = render_result_txt_mode(
+        channels,
+        config,
+        Some(timestamp_display),
+        false,
+        None,
+        RenderMode::Placeholders,
+    );
+    files.push(GenerationFile::new("result.txt", result_txt.into_bytes()));
+    artifacts.result_txt = Some("result.txt".to_string());
+
     if config.open_m3u_result {
-        write_atomic(&config.output_dir.join("result.m3u"), result_m3u.as_bytes()).await?;
+        let result_m3u = render_m3u_mode(channels, config, false, None, RenderMode::Placeholders);
+        files.push(GenerationFile::new("result.m3u", result_m3u.into_bytes()));
+        artifacts.result_m3u = Some("result.m3u".to_string());
     }
     if config.open_rtmp {
-        write_atomic(&config.output_dir.join("hls.txt"), hls_txt.as_bytes()).await?;
+        let hls_txt = render_result_txt(channels, config, Some(timestamp_display), true, None);
+        files.push(GenerationFile::new("hls.txt", hls_txt.into_bytes()));
+        artifacts.hls_txt = Some("hls.txt".to_string());
         if config.open_m3u_result {
-            write_atomic(&config.output_dir.join("hls.m3u"), hls_m3u.as_bytes()).await?;
+            let hls_m3u = render_m3u(channels, config, true, None);
+            files.push(GenerationFile::new("hls.m3u", hls_m3u.into_bytes()));
+            artifacts.hls_m3u = Some("hls.m3u".to_string());
         }
     }
 
@@ -74,43 +156,108 @@ pub async fn write_outputs(
             .iter()
             .all(|(_, candidates)| candidates.is_empty())
         {
-            clear_stale_family_files(&config.output_dir, family).await?;
             continue;
         }
-        let family_dir = config.output_dir.join(family.as_str());
-        tokio::fs::create_dir_all(&family_dir)
-            .await
-            .with_context(|| format!("failed to create {}", family_dir.display()))?;
-        let result_txt = render_result_txt(
+        let family_name = family.as_str();
+        let result_path = format!("{family_name}/result.txt");
+        let result_txt = render_result_txt_mode(
             channels,
             config,
             Some(timestamp_display),
             false,
             Some(family),
+            RenderMode::Placeholders,
         );
-        let hls_txt = render_result_txt(
-            channels,
-            config,
-            Some(timestamp_display),
-            true,
-            Some(family),
-        );
-        write_atomic(&family_dir.join("result.txt"), result_txt.as_bytes()).await?;
+        files.push(GenerationFile::new(
+            result_path.clone(),
+            result_txt.into_bytes(),
+        ));
+        artifacts.family_files.push(result_path);
         if config.open_m3u_result {
-            let result_m3u = render_m3u(channels, config, false, Some(family));
-            write_atomic(&family_dir.join("result.m3u"), result_m3u.as_bytes()).await?;
+            let result_m3u_path = format!("{family_name}/result.m3u");
+            let result_m3u = render_m3u_mode(
+                channels,
+                config,
+                false,
+                Some(family),
+                RenderMode::Placeholders,
+            );
+            files.push(GenerationFile::new(
+                result_m3u_path.clone(),
+                result_m3u.into_bytes(),
+            ));
+            artifacts.family_files.push(result_m3u_path);
         }
         if config.open_rtmp {
-            write_atomic(&family_dir.join("hls.txt"), hls_txt.as_bytes()).await?;
+            let hls_txt_path = format!("{family_name}/hls.txt");
+            let hls_txt = render_result_txt(
+                channels,
+                config,
+                Some(timestamp_display),
+                true,
+                Some(family),
+            );
+            files.push(GenerationFile::new(
+                hls_txt_path.clone(),
+                hls_txt.into_bytes(),
+            ));
+            artifacts.family_files.push(hls_txt_path);
             if config.open_m3u_result {
+                let hls_m3u_path = format!("{family_name}/hls.m3u");
                 let hls_m3u = render_m3u(channels, config, true, Some(family));
-                write_atomic(&family_dir.join("hls.m3u"), hls_m3u.as_bytes()).await?;
+                files.push(GenerationFile::new(
+                    hls_m3u_path.clone(),
+                    hls_m3u.into_bytes(),
+                ));
+                artifacts.family_files.push(hls_m3u_path);
             }
         }
     }
 
+    // 4. Public candidate pool + metadata (no raw URLs, headers or tokens).
     let summary = summarize_outputs(channels, config);
-    write_candidate_metadata(&config.output_dir, channels).await?;
+    let pool = build_candidate_pool(run_id, channels, config);
+    let pool_bytes = serde_json::to_vec_pretty(&pool)?;
+    files.push(GenerationFile::new(
+        "data/candidate-pool.v1.json",
+        pool_bytes,
+    ));
+    artifacts.candidate_pool = Some("data/candidate-pool.v1.json".to_string());
+
+    let metadata = build_candidate_metadata(channels);
+    let metadata_bytes = serde_json::to_vec_pretty(&metadata)?;
+    files.push(GenerationFile::new(
+        "data/candidate-metadata.json",
+        metadata_bytes,
+    ));
+    artifacts.candidate_metadata = Some("data/candidate-metadata.json".to_string());
+
+    // 5. Commit the immutable generation, mirror legacy files and write
+    //    `data/catalog.reload` atomically.
+    let mut draft = GenerationDraft::new(
+        run_id,
+        timestamp_display,
+        identity_result.snapshot_meta(),
+        secret_meta,
+    );
+    draft.files = files;
+    draft.artifacts = artifacts;
+    draft.channels = summary.channels;
+    draft.candidates = channels
+        .iter()
+        .map(|channel| channel.candidates.len())
+        .sum();
+    draft.selected_candidates = summary.urls;
+    let outcome = commit_generation(&config.output_dir, draft, &secrets)?;
+    tracing::info!(
+        run_id = %outcome.run_id,
+        sequence = outcome.sequence,
+        generation = %outcome.generation_dir.display(),
+        mirrored = outcome.mirrored_files.len(),
+        "generation committed"
+    );
+
+    // 6. Redacted diagnostics stay top-level (not part of the generation).
     write_logs(
         config,
         run_id,
@@ -120,58 +267,216 @@ pub async fn write_outputs(
         summary,
     )
     .await?;
-    write_reload_marker(&config.output_dir, run_id).await?;
     Ok(summary)
 }
 
-async fn write_candidate_metadata(output_dir: &Path, channels: &[ChannelPlan]) -> Result<()> {
+fn build_channel_observations(channels: &[ChannelPlan]) -> Vec<ChannelObservation> {
+    channels
+        .iter()
+        .map(|channel| {
+            let mut candidate_ids = Vec::new();
+            let mut url_hashes = Vec::new();
+            for candidate in &channel.candidates {
+                if !candidate_ids.contains(&candidate.id) {
+                    candidate_ids.push(candidate.id.clone());
+                }
+                url_hashes.push(url_hash(&candidate.url));
+            }
+            ChannelObservation::new(
+                channel.key.as_str(),
+                channel.name.clone(),
+                channel.category.clone(),
+                channel.primary.clone(),
+                candidate_ids,
+                url_hashes,
+            )
+        })
+        .collect()
+}
+
+fn build_candidate_pool(
+    run_id: &str,
+    channels: &[ChannelPlan],
+    config: &UpdateConfig,
+) -> CandidatePool {
+    let public_base = config.public_url.trim_end_matches('/');
+    let pool_channels = channels
+        .iter()
+        .map(|channel| {
+            let canonical_url = channel
+                .channel_id
+                .as_deref()
+                .map(|channel_id| format!("{public_base}/hls/{channel_id}.m3u8"));
+            let mut selected: Vec<(usize, &UpdateCandidate)> = channel
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.selected && candidate.output_order.is_some())
+                .map(|candidate| (candidate.output_order.unwrap_or(usize::MAX), candidate))
+                .collect();
+            selected.sort_by_key(|(order, _)| *order);
+            let selected_candidate_ids = selected
+                .iter()
+                .map(|(_, candidate)| candidate.id.clone())
+                .collect();
+            let candidates = channel
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    let public_url = canonical_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{public_base}/hls/{}.m3u8", candidate.id));
+                    let legacy_url = format!("{public_base}/hls/{}.m3u8", candidate.id);
+                    let literal_family = candidate.ipv_type.as_str().to_string();
+                    let is_published = candidate.selected && candidate.output_order.is_some();
+                    let selectable = candidate.valid || is_published;
+                    let filter_reason = if is_published {
+                        None
+                    } else if candidate.valid {
+                        Some("not_selected".to_string())
+                    } else {
+                        Some(candidate.status.as_str().to_string())
+                    };
+                    let metadata = candidate_source_metadata(candidate);
+                    CandidateRecord {
+                        candidate_id: candidate.id.clone(),
+                        legacy_id: candidate.id.clone(),
+                        public_url,
+                        legacy_url,
+                        url_hash: url_hash(&candidate.url),
+                        url_display: display_url(&candidate.url),
+                        secret_ref: SecretStore::secret_ref(&candidate.id),
+                        origin: candidate.origin,
+                        literal_family: literal_family.clone(),
+                        transport_families: vec![literal_family],
+                        fingerprint: source_fingerprint(&candidate.url, &candidate.headers),
+                        header_names: candidate.headers.keys().cloned().collect(),
+                        selectable,
+                        filter_reason,
+                        published_rank: candidate.output_order,
+                        status: candidate.status.as_str().to_string(),
+                        metadata,
+                        delay_ms: candidate.delay_ms,
+                        speed_mib_s: candidate.speed_mib_s,
+                        extra_info: candidate.extra_info.clone(),
+                    }
+                })
+                .collect();
+            ChannelCandidatePool {
+                channel_key: channel.key.as_str().to_string(),
+                channel_id: channel.channel_id.clone(),
+                name: channel.name.clone(),
+                category: channel.category.clone(),
+                primary: channel.primary.clone(),
+                normalized: channel.normalized.clone(),
+                logo: channel.logo.clone(),
+                candidates,
+                selected_candidate_ids,
+            }
+        })
+        .collect();
+    CandidatePool {
+        schema: CANDIDATE_POOL_SCHEMA.to_string(),
+        run_id: run_id.to_string(),
+        generated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        channels: pool_channels,
+    }
+}
+
+/// Maps update-pipeline metadata onto the public candidate metadata schema.
+fn candidate_source_metadata(candidate: &UpdateCandidate) -> SourceMetadata {
+    SourceMetadata {
+        video_codec: candidate.video_codec.clone(),
+        audio_codec: candidate.audio_codec.clone(),
+        width: candidate
+            .resolution
+            .and_then(|resolution| u32::try_from(resolution.width).ok()),
+        height: candidate
+            .resolution
+            .and_then(|resolution| u32::try_from(resolution.height).ok()),
+        fps: candidate.fps.filter(|fps| fps.is_finite()),
+        video_profile: candidate.video_profile.clone(),
+        video_level: candidate.video_level.clone(),
+        pix_fmt: candidate.pix_fmt.clone(),
+        bit_depth: candidate.bit_depth,
+        b_frames: candidate.b_frames,
+        gop_frames: candidate.gop_frames,
+        video_bitrate_kbps: candidate.video_bitrate_kbps,
+        audio_bitrate_kbps: candidate.audio_bitrate_kbps,
+        audio_sample_rate: candidate.audio_sample_rate,
+        audio_channels: candidate.audio_channels,
+    }
+}
+
+fn build_candidate_metadata(channels: &[ChannelPlan]) -> BTreeMap<String, SourceMetadata> {
     let mut metadata: BTreeMap<String, SourceMetadata> = BTreeMap::new();
     for channel in channels {
-        for candidate in selected_candidates(channel) {
-            let value = SourceMetadata {
-                video_codec: candidate.video_codec.clone(),
-                audio_codec: candidate.audio_codec.clone(),
-                width: candidate
-                    .resolution
-                    .and_then(|resolution| u32::try_from(resolution.width).ok()),
-                height: candidate
-                    .resolution
-                    .and_then(|resolution| u32::try_from(resolution.height).ok()),
-                fps: candidate.fps.filter(|fps| fps.is_finite()),
-            };
+        for candidate in &channel.candidates {
+            let value = candidate_source_metadata(candidate);
             if value != SourceMetadata::default() {
                 metadata.insert(candidate.id.clone(), value);
             }
         }
     }
-    let content = serde_json::to_vec_pretty(&metadata)?;
-    write_atomic(
-        &output_dir.join("data").join("candidate-metadata.json"),
-        &content,
-    )
-    .await
+    metadata
 }
 
-/// Removes files from a protocol subdirectory when this run has no selected
-/// sources for that protocol, so stale `ipv4/` or `ipv6/` files are not served
-/// after a successful update with an empty family.
-async fn clear_stale_family_files(output_dir: &Path, family: IpFamily) -> Result<()> {
-    let family_dir = output_dir.join(family.as_str());
-    for filename in ["result.txt", "result.m3u", "hls.txt", "hls.m3u"] {
-        let path = family_dir.join(filename);
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("failed to remove stale {}", path.display()));
-            }
+/// One legacy id claimed by more than one channel in the same update run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HlsLegacyConflict {
+    pub legacy_id: String,
+    pub channels: Vec<String>,
+    pub channel_ids: Vec<Option<String>>,
+}
+
+/// Returns legacy candidate ids that appear under more than one channel.
+pub fn legacy_hls_conflicts(channels: &[ChannelPlan]) -> Vec<HlsLegacyConflict> {
+    let mut owners: BTreeMap<&str, Vec<(&ChannelPlan, &UpdateCandidate)>> = BTreeMap::new();
+    for channel in channels {
+        for candidate in &channel.candidates {
+            owners
+                .entry(candidate.id.as_str())
+                .or_default()
+                .push((channel, candidate));
         }
     }
-    // Remove the now-empty directory when possible; an unrelated file in it
-    // should not fail a successful update.
-    let _ = tokio::fs::remove_dir(&family_dir).await;
-    Ok(())
+    owners
+        .into_iter()
+        .filter_map(|(legacy_id, entries)| {
+            let mut channel_keys: Vec<&str> = Vec::new();
+            for (channel, _) in &entries {
+                if !channel_keys.contains(&channel.key.as_str()) {
+                    channel_keys.push(channel.key.as_str());
+                }
+            }
+            if channel_keys.len() < 2 {
+                return None;
+            }
+            let mut names = Vec::new();
+            let mut channel_ids = Vec::new();
+            for channel_key in channel_keys {
+                if let Some((channel, _)) = entries
+                    .iter()
+                    .find(|(channel, _)| channel.key.as_str() == channel_key)
+                {
+                    names.push(channel.name.clone());
+                    channel_ids.push(channel.channel_id.clone());
+                }
+            }
+            Some(HlsLegacyConflict {
+                legacy_id: legacy_id.to_string(),
+                channels: names,
+                channel_ids,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenderMode {
+    /// Raw upstream URLs (legacy direct API use in tests).
+    Raw,
+    /// `{{secret:...}}` placeholders for immutable generation files.
+    Placeholders,
 }
 
 /// Renders `result.txt` or `hls.txt`, optionally restricted to one protocol.
@@ -182,13 +487,27 @@ pub fn render_result_txt(
     hls: bool,
     family: Option<IpFamily>,
 ) -> String {
+    render_result_txt_mode(channels, config, timestamp, hls, family, RenderMode::Raw)
+}
+
+fn render_result_txt_mode(
+    channels: &[ChannelPlan],
+    config: &UpdateConfig,
+    timestamp: Option<&str>,
+    hls: bool,
+    family: Option<IpFamily>,
+    mode: RenderMode,
+) -> String {
+    let conflicts = legacy_conflict_set(channels, hls);
     let groups = grouped_channels(channels, family);
     let first_url = groups
         .iter()
-        .flat_map(|(_, channels)| channels.iter())
-        .flat_map(|(_, candidates)| candidates.iter())
+        .flat_map(|(_, group_channels)| group_channels.iter())
+        .flat_map(|(channel, candidates)| {
+            listing_entries(channel, candidates, config, hls, mode, &conflicts)
+        })
+        .map(|(url, _)| url)
         .next()
-        .map(|candidate| display_url(candidate, config, hls))
         .unwrap_or_default();
 
     let update_group = (config.open_update_time && family.is_none()).then(|| TxtGroup {
@@ -204,16 +523,15 @@ pub fn render_result_txt(
     }
 
     for (category, group_channels) in &groups {
+        let mut lines = Vec::new();
+        for (channel, candidates) in group_channels {
+            for (url, _) in listing_entries(channel, candidates, config, hls, mode, &conflicts) {
+                lines.push((channel.name.clone(), url));
+            }
+        }
         let group = TxtGroup {
             category: category.clone(),
-            lines: group_channels
-                .iter()
-                .flat_map(|(channel, candidates)| {
-                    candidates.iter().map(move |candidate| {
-                        (channel.name.clone(), display_url(candidate, config, hls))
-                    })
-                })
-                .collect(),
+            lines,
         };
         append_txt_group(&mut output, &group);
     }
@@ -255,6 +573,17 @@ pub fn render_m3u(
     hls: bool,
     family: Option<IpFamily>,
 ) -> String {
+    render_m3u_mode(channels, config, hls, family, RenderMode::Raw)
+}
+
+fn render_m3u_mode(
+    channels: &[ChannelPlan],
+    config: &UpdateConfig,
+    hls: bool,
+    family: Option<IpFamily>,
+    mode: RenderMode,
+) -> String {
+    let conflicts = legacy_conflict_set(channels, hls);
     let mut output = String::new();
     output.push_str("#EXTM3U");
     if config.open_epg {
@@ -267,7 +596,8 @@ pub fn render_m3u(
 
     for (channel, candidates) in channels_with_family(channels, family) {
         let logo = logo_url(channel, config);
-        for candidate in candidates {
+        let entries = listing_entries(channel, &candidates, config, hls, mode, &conflicts);
+        for (url, source) in entries {
             output.push_str("#EXTINF:-1 ");
             output.push_str(&format!(
                 "tvg-id=\"{}\" ",
@@ -283,20 +613,138 @@ pub fn render_m3u(
                 escape_m3u_attribute(&channel.category),
                 channel.name
             ));
-            if config.open_headers {
-                for (key, value) in &candidate.headers {
-                    output.push_str(&format!(
-                        "#EXTVLCOPT:http-{}={}\n",
-                        key.to_ascii_lowercase(),
-                        value
-                    ));
+            // Upstream request headers are only emitted for upstream
+            // `result.m3u` URLs, never for relay `hls.m3u` URLs.
+            if !hls && config.open_headers {
+                if let Some(candidate) = source {
+                    for key in candidate.headers.keys() {
+                        let value = match mode {
+                            RenderMode::Raw => {
+                                candidate.headers.get(key).cloned().unwrap_or_default()
+                            }
+                            RenderMode::Placeholders => format!(
+                                "{{{{secret_header:{}:{}}}}}",
+                                SecretStore::secret_ref(&candidate.id),
+                                key
+                            ),
+                        };
+                        output.push_str(&format!(
+                            "#EXTVLCOPT:http-{}={}\n",
+                            key.to_ascii_lowercase(),
+                            value
+                        ));
+                    }
                 }
             }
-            output.push_str(&display_url(candidate, config, hls));
+            output.push_str(&url);
             output.push('\n');
         }
     }
     output
+}
+
+fn legacy_conflict_set(channels: &[ChannelPlan], hls: bool) -> HashSet<String> {
+    if !hls {
+        return HashSet::new();
+    }
+    let conflicts = legacy_hls_conflicts(channels);
+    for conflict in &conflicts {
+        warn!(
+            legacy_id = %conflict.legacy_id,
+            channels = %conflict.channels.join(", "),
+            channel_ids = ?conflict.channel_ids,
+            "legacy id maps to multiple channels; refusing to emit the ambiguous legacy URL and emitting canonical channel URLs instead"
+        );
+    }
+    conflicts
+        .into_iter()
+        .map(|conflict| conflict.legacy_id)
+        .collect()
+}
+
+fn listing_entries<'a>(
+    channel: &ChannelPlan,
+    candidates: &[&'a UpdateCandidate],
+    config: &UpdateConfig,
+    hls: bool,
+    mode: RenderMode,
+    conflicts: &HashSet<String>,
+) -> Vec<(String, Option<&'a UpdateCandidate>)> {
+    if !hls {
+        return candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    display_source_url(candidate, config, mode),
+                    Some(*candidate),
+                )
+            })
+            .collect();
+    }
+    let public_base = config.public_url.trim_end_matches('/');
+    if !config.legacy_hls_listing {
+        // Canonical mode: exactly one canonical URL per channel.
+        if let Some(channel_id) = channel.channel_id.as_deref() {
+            return vec![(format!("{public_base}/hls/{channel_id}.m3u8"), None)];
+        }
+        return candidates
+            .first()
+            .map(|candidate| (format!("{public_base}/hls/{}.m3u8", candidate.id), None))
+            .into_iter()
+            .collect();
+    }
+    // Legacy compatibility mode: unique legacy ids keep their historical
+    // URLs. Conflicting legacy ids never emit a URL that would route to the
+    // wrong channel; they fall back to the canonical channel URL, deduped.
+    let mut entries = Vec::new();
+    let mut emitted_canonical = false;
+    for candidate in candidates {
+        if conflicts.contains(&candidate.id) {
+            if emitted_canonical {
+                continue;
+            }
+            if let Some(channel_id) = channel.channel_id.as_deref() {
+                entries.push((format!("{public_base}/hls/{channel_id}.m3u8"), None));
+                emitted_canonical = true;
+            } else {
+                warn!(
+                    channel = %channel.name,
+                    legacy_id = %candidate.id,
+                    "ambiguous legacy id and no canonical channel id; skipping unsafe legacy URL"
+                );
+            }
+            continue;
+        }
+        entries.push((format!("{public_base}/hls/{}.m3u8", candidate.id), None));
+    }
+    entries
+}
+
+fn display_source_url(
+    candidate: &UpdateCandidate,
+    config: &UpdateConfig,
+    mode: RenderMode,
+) -> String {
+    let base = match mode {
+        RenderMode::Raw => candidate.url.clone(),
+        RenderMode::Placeholders => {
+            format!("{{{{secret:{}}}}}", SecretStore::secret_ref(&candidate.id))
+        }
+    };
+    if !config.open_url_info {
+        return base;
+    }
+    let extra = candidate
+        .extra_info
+        .as_deref()
+        .filter(|value| !value.is_empty() && *value != "!")
+        .unwrap_or_else(|| candidate.origin_name());
+    let separator = if candidate.url.contains('$') {
+        "-"
+    } else {
+        "$"
+    };
+    format!("{base}{separator}{extra}")
 }
 
 type CandidateRefs<'a> = Vec<&'a UpdateCandidate>;
@@ -370,30 +818,6 @@ fn append_txt_group(output: &mut String, group: &TxtGroup) {
         output.push_str(url);
         output.push('\n');
     }
-}
-
-fn display_url(candidate: &UpdateCandidate, config: &UpdateConfig, hls: bool) -> String {
-    if hls {
-        return format!(
-            "{}/hls/{}.m3u8",
-            config.public_url.trim_end_matches('/'),
-            candidate.id
-        );
-    }
-    if !config.open_url_info {
-        return candidate.url.clone();
-    }
-    let extra = candidate
-        .extra_info
-        .as_deref()
-        .filter(|value| !value.is_empty() && *value != "!")
-        .unwrap_or_else(|| candidate.origin_name());
-    let separator = if candidate.url.contains('$') {
-        "-"
-    } else {
-        "$"
-    };
-    format!("{}{separator}{extra}", candidate.url)
 }
 
 fn logo_url(channel: &ChannelPlan, config: &UpdateConfig) -> String {
@@ -569,15 +993,22 @@ async fn write_logs(
                 "event": "subscribe.unmatch",
                 "run_id": run_id,
                 "name": entry.name,
-                "url": entry.url,
-                "source": entry.source,
+                "url": display_url(&entry.url),
+                "source": display_url(&entry.source),
             })
         })
         .collect();
     let unmatched_log: Vec<String> = unmatched
         .iter()
         .take(LOG_LIMIT)
-        .map(|entry| format!("{}\t{}\t{}", entry.name, entry.url, entry.source))
+        .map(|entry| {
+            format!(
+                "{}\t{}\t{}",
+                entry.name,
+                display_url(&entry.url),
+                display_url(&entry.source)
+            )
+        })
         .collect();
     write_atomic(
         &log_dir.join("unmatch.jsonl"),
@@ -623,8 +1054,11 @@ async fn write_logs(
     if !raw_subscriptions.is_empty() {
         tokio::fs::create_dir_all(&subscribe_dir).await?;
         for raw in raw_subscriptions {
-            let filename = format!("{}.txt", sanitize_url(&raw.url));
-            write_atomic(&subscribe_dir.join(filename), raw.body.as_bytes()).await?;
+            // Subscription bodies can contain credentialed URLs; the log copy
+            // is redacted so tokens never land in `output/log`.
+            let filename = format!("{}.txt", sanitize_url(&display_url(&raw.url)));
+            let redacted_body = crate::secrets::redact_text(&raw.body);
+            write_atomic(&subscribe_dir.join(filename), redacted_body.as_bytes()).await?;
         }
     }
     Ok(())
@@ -643,7 +1077,10 @@ fn candidate_json(
         "category": category,
         "id": candidate.id.as_str(),
         "name": name,
-        "url": candidate.url.as_str(),
+        "url": display_url(&candidate.url),
+        "url_display": display_url(&candidate.url),
+        "url_hash": url_hash(&candidate.url),
+        "secret_ref": SecretStore::secret_ref(&candidate.id),
         "origin": origin_key(candidate.origin),
         "origin_name": origin_name(candidate.origin),
         "ipv_type": candidate.ipv_type.as_str(),
@@ -664,7 +1101,7 @@ fn speed_log_line(channel: &ChannelPlan, candidate: &UpdateCandidate) -> String 
     format!(
         "Name: {}, URL: {}, From: {}, IPv_Type: {}, Delay: {} ms, Speed: {:.2} M/s, Resolution: {}, Status: {}",
         channel.name,
-        candidate.url,
+        display_url(&candidate.url),
         candidate.origin_name(),
         candidate.ipv_type.as_str(),
         candidate.delay_ms,
@@ -934,6 +1371,7 @@ mod tests {
         candidate.status = TestStatus::Valid;
         let mut channel = ChannelPlan {
             key: ChannelKey::from_names("📺央视频道", "CCTV-1"),
+            channel_id: None,
             category: "📺央视频道".to_string(),
             name: "CCTV-1".to_string(),
             primary: "CCTV-1".to_string(),
@@ -1056,6 +1494,7 @@ mod tests {
         candidate.speed_mib_s = 2.0;
         let mut channel = ChannelPlan {
             key: ChannelKey::from_names("测试", "测试台"),
+            channel_id: None,
             category: "测试".to_string(),
             name: "测试台".to_string(),
             primary: "测试台".to_string(),
@@ -1081,11 +1520,12 @@ mod tests {
             std::fs::write(stale_dir.join(filename), "stale").expect("stale family file");
         }
 
+        let mut channels = vec![channel];
         let summary = write_outputs(
             &config,
             "run-1",
             "2026-12-30 08:00:00",
-            std::slice::from_ref(&channel),
+            &mut channels,
             &[],
             &[],
         )

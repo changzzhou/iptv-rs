@@ -5,15 +5,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use iptv_rs::app::{AppState, serve_with_shutdown, shutdown_signal};
+use iptv_rs::app::{AppState, bind_listener, serve_with_shutdown, shutdown_signal};
 use iptv_rs::catalog::Catalog;
 use iptv_rs::catalog::probe::probe_catalog;
 use iptv_rs::compat::ids::stable_result_id;
 use iptv_rs::config::{CliOverrides, Settings, TranscodeMode};
+use iptv_rs::generation;
+use iptv_rs::identity::AmbiguousLegacyPolicy;
 use iptv_rs::observability::logs::init_logging;
 use iptv_rs::scheduler::{SchedulerConfig, SchedulerRunOutcome, SchedulerStatus, run_scheduler};
 use iptv_rs::update::{self, SpeedTestMode, UpdateCliOverrides};
@@ -39,6 +40,10 @@ enum Command {
     CheckConfig(CheckConfigArgs),
     /// Print stable_result_id values for a URL or a loaded catalog.
     DumpIds(DumpIdsArgs),
+    /// Force the committed generation pointer to an earlier committed generation.
+    Rollback(RollbackArgs),
+    /// Re-mirror top-level compatibility outputs from the committed generation.
+    RepairMirrors(RepairMirrorsArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -139,6 +144,12 @@ struct ServeArgs {
     /// Run one full update before loading the catalog and starting the relay.
     #[arg(long)]
     update_on_start: bool,
+    /// Resolution policy for ambiguous legacy identifiers: first or reject.
+    #[arg(long, value_enum)]
+    ambiguous_legacy_policy: Option<AmbiguousLegacyPolicy>,
+    /// Explicit restricted secret store path (defaults to the generation hint).
+    #[arg(long, alias = "secret-store-path")]
+    secret_store: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -184,6 +195,35 @@ struct DumpIdsArgs {
 }
 
 #[derive(Debug, Args)]
+struct RollbackArgs {
+    /// Directory containing current.json and generations/.
+    #[arg(long)]
+    output_dir: PathBuf,
+    /// Target committed generation run id to restore.
+    #[arg(long)]
+    run_id: String,
+    /// Runtime directory hosting the restricted secret store.
+    #[arg(long)]
+    runtime_dir: Option<PathBuf>,
+    /// Print the outcome as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct RepairMirrorsArgs {
+    /// Directory containing current.json and generations/.
+    #[arg(long)]
+    output_dir: PathBuf,
+    /// Runtime directory hosting the restricted secret store.
+    #[arg(long)]
+    runtime_dir: Option<PathBuf>,
+    /// Print the outcome as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct UpdateArgs {
     /// Directory containing config.ini, user_config.ini and source lists.
     #[arg(long)]
@@ -221,6 +261,8 @@ async fn run() -> Result<()> {
         Command::Update(args) => run_update_command(args).await,
         Command::CheckConfig(args) => run_check_config(args).await,
         Command::DumpIds(args) => run_dump_ids(args),
+        Command::Rollback(args) => run_rollback_command(args),
+        Command::RepairMirrors(args) => run_repair_mirrors_command(args),
     }
 }
 
@@ -249,7 +291,11 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         .await?;
     }
     verify_ffmpeg(&settings.ffmpeg_path).await?;
-    let catalog = Catalog::load(&settings.output_dir, settings.candidates_file.as_deref())?;
+    let catalog = Catalog::load_with_options(
+        &settings.output_dir,
+        settings.candidates_file.as_deref(),
+        settings.catalog_load_options(),
+    )?;
     if catalog.is_empty() {
         warn!(
             output_dir = %settings.output_dir.display(),
@@ -262,9 +308,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let max_streams = settings.max_streams;
     let catalog_channels = catalog.channels().len();
     let catalog_candidates = catalog.candidate_count();
-    let listener = TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("failed to bind listen address {listen}"))?;
+    let listener = bind_listener(listen).await?;
     let state = AppState::new(settings, catalog).await?;
     info!(
         %listen,
@@ -331,12 +375,14 @@ fn spawn_scheduler_task(
     };
     let output_dir = settings.output_dir.clone();
     let public_url = settings.public_url.clone();
+    let outcome_status = status.clone();
     Some(tokio::spawn(async move {
         run_scheduler(config, status, cancel, move |cancel| {
             let config_dir = config_dir.clone();
             let output_dir = output_dir.clone();
             let public_url = public_url.clone();
             let registry = registry.clone();
+            let outcome_status = outcome_status.clone();
             async move {
                 let overrides = UpdateCliOverrides {
                     public_url,
@@ -346,10 +392,16 @@ fn spawn_scheduler_task(
                     .await
                 {
                     Ok(Some(report)) => {
+                        let outcome = SchedulerRunOutcome::from_report(&report);
+                        // Mark the scheduler finished before the potentially
+                        // slow generation/catalog reload so /api/update/status
+                        // never observes run_state=completed with an older
+                        // scheduler snapshot.
+                        outcome_status.mark_finished(&outcome, chrono::Utc::now());
                         if let Err(error) = registry.reload_if_changed().await {
                             warn!(%error, "failed to reload catalog after scheduled update");
                         }
-                        Ok(SchedulerRunOutcome::from_report(&report))
+                        Ok(outcome)
                     }
                     Ok(None) => Ok(SchedulerRunOutcome {
                         status: "cancelled".to_string(),
@@ -390,11 +442,59 @@ async fn run_update_command(args: UpdateArgs) -> Result<()> {
     Ok(())
 }
 
+fn run_rollback_command(args: RollbackArgs) -> Result<()> {
+    let outcome = generation::rollback_to_generation_with_runtime_dir(
+        &args.output_dir,
+        &args.run_id,
+        args.runtime_dir.as_deref(),
+    )?;
+    print_mirror_outcome("rollback", &outcome, args.json)
+}
+
+fn run_repair_mirrors_command(args: RepairMirrorsArgs) -> Result<()> {
+    let outcome =
+        generation::repair_mirrors_with_runtime_dir(&args.output_dir, args.runtime_dir.as_deref())?;
+    print_mirror_outcome("repair-mirrors", &outcome, args.json)
+}
+
+fn print_mirror_outcome(
+    command: &str,
+    outcome: &generation::RollbackOutcome,
+    as_json: bool,
+) -> Result<()> {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "command": command,
+                "run_id": outcome.run_id,
+                "previous_run_id": outcome.previous_run_id,
+                "pointer_switched": outcome.pointer_switched,
+                "mirrored_files": outcome.mirrored_files,
+                "reload_marker": outcome.reload_marker,
+            }))?
+        );
+    } else {
+        println!(
+            "{command} {}: mirrored={} pointer_switched={} previous={}",
+            outcome.run_id,
+            outcome.mirrored_files.len(),
+            outcome.pointer_switched,
+            outcome.previous_run_id.as_deref().unwrap_or("-"),
+        );
+    }
+    Ok(())
+}
+
 async fn run_check_config(args: CheckConfigArgs) -> Result<()> {
     let overrides = SettingsOverrides::from_check(&args);
     let settings = Settings::load(overrides)?;
     verify_ffmpeg(&settings.ffmpeg_path).await?;
-    let catalog = Catalog::load(&settings.output_dir, settings.candidates_file.as_deref())?;
+    let catalog = Catalog::load_with_options(
+        &settings.output_dir,
+        settings.candidates_file.as_deref(),
+        settings.catalog_load_options(),
+    )?;
 
     let summary = json!({
         "listen": settings.listen.to_string(),
@@ -491,7 +591,12 @@ fn run_dump_ids(args: DumpIdsArgs) -> Result<()> {
     let catalog = Catalog::load(&output_dir, args.candidates.as_deref())?;
     for channel in catalog.channels() {
         for candidate in &channel.candidates {
-            println!("{}\t{}\t{}", channel.key, candidate.id, candidate.url);
+            println!(
+                "{}\t{}\t{}",
+                channel.key,
+                candidate.id,
+                iptv_rs::secrets::display_url(&candidate.url)
+            );
         }
     }
     Ok(())
@@ -558,6 +663,8 @@ impl SettingsOverrides {
             },
             poll_interval_ms: args.poll_interval_ms,
             startup_timeout_seconds: args.startup_timeout_seconds,
+            ambiguous_legacy_policy: args.ambiguous_legacy_policy,
+            secret_store_path: args.secret_store.clone(),
         }
     }
 

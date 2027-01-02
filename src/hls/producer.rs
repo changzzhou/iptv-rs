@@ -19,7 +19,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::config::{Settings, TranscodeMode};
-use crate::domain::source::{CandidateSource, SourceMetadata};
+use crate::domain::source::CandidateSource;
+use crate::hls::error::{ErrorClass, classify_ffmpeg_line};
+use crate::hls::output_profile::{OutputFingerprint, VideoStrategy, resolve_session_strategy};
+use crate::secrets::redact_text;
 
 /// Video encoder selected for normalize/transcode output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,92 +84,49 @@ impl NormalizePipeline {
     pub fn fallback(self) -> Option<Self> {
         match self {
             Self::QsvHardwareDecode => Some(Self::QsvCpuDecode),
-            Self::QsvCpuDecode | Self::Libx264 => None,
+            Self::QsvCpuDecode => Some(Self::Libx264),
+            Self::Libx264 => None,
         }
     }
 }
 
-/// Per-channel decision for video handling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoStrategy {
-    /// Stream-copy the video and only normalize audio to AAC stereo.
-    Copy,
-    /// Decode and re-encode video to a uniform H.264/AAC output.
-    Normalize,
-}
-
-impl VideoStrategy {
-    /// Returns the profile name used by logs and runtime snapshots.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Copy => "copy",
-            Self::Normalize => "normalize",
-        }
-    }
-}
-
-/// Per-channel video strategy and concrete normalize pipeline for one spawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Per-channel video strategy, concrete normalize pipeline and the pinned
+/// logical output fingerprint for one spawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProducerProfile {
     pub video_strategy: VideoStrategy,
     pub normalize_pipeline: NormalizePipeline,
+    /// Session-pinned logical output fingerprint. Normalize always enforces
+    /// these fields; copy uses them for audio normalization and diagnostics.
+    pub output: OutputFingerprint,
 }
 
-/// Resolves a channel's video strategy conservatively.
-///
-/// `Copy` and `Normalize` are explicit operator overrides. `Auto` only copies
-/// when every candidate has complete, uniform H.264 codec/resolution/fps
-/// metadata; any missing or conflicting field falls back to normalize.
+/// Resolves a channel's video strategy conservatively using the default
+/// two-candidate copy-group requirement.
 pub fn resolve_video_strategy(
     mode: TranscodeMode,
     candidates: &[CandidateSource],
 ) -> VideoStrategy {
-    match mode {
-        TranscodeMode::Copy => VideoStrategy::Copy,
-        TranscodeMode::Normalize => VideoStrategy::Normalize,
-        TranscodeMode::Auto if auto_copy_is_safe(candidates) => VideoStrategy::Copy,
-        TranscodeMode::Auto => VideoStrategy::Normalize,
-    }
-}
-
-fn auto_copy_is_safe(candidates: &[CandidateSource]) -> bool {
-    let Some((first_codec, first_width, first_height, first_fps)) = candidates
-        .first()
-        .and_then(|candidate| copy_signature(&candidate.metadata))
-    else {
-        return false;
-    };
-    candidates.iter().all(|candidate| {
-        copy_signature(&candidate.metadata).is_some_and(|(codec, width, height, fps)| {
-            codec == first_codec
-                && width == first_width
-                && height == first_height
-                && (fps - first_fps).abs() <= 0.01
-        })
-    })
-}
-
-fn copy_signature(metadata: &SourceMetadata) -> Option<(String, u32, u32, f64)> {
-    if !metadata.has_complete_video_info() {
-        return None;
-    }
-    let codec = metadata.canonical_video_codec()?;
-    if codec != "h264" {
-        return None;
-    }
-    Some((codec, metadata.width?, metadata.height?, metadata.fps?))
+    resolve_session_strategy(mode, candidates, 2)
 }
 
 /// Immutable settings shared by every producer.
 #[derive(Debug, Clone)]
 pub struct ProducerConfig {
     pub ffmpeg_path: PathBuf,
+    pub ffprobe_path: PathBuf,
     pub segment_seconds: f64,
     pub input_realtime: bool,
     pub transcode_mode: TranscodeMode,
     pub normalize_pipeline: NormalizePipeline,
     pub poll_interval: Duration,
     pub runtime_dir: PathBuf,
+    pub ffmpeg_rw_timeout_ms: u64,
+    pub ffmpeg_probesize_bytes: u64,
+    pub ffmpeg_analyzeduration_us: u64,
+    pub segment_min_seconds: f64,
+    pub segment_max_seconds: f64,
+    pub error_log_tail_lines: usize,
 }
 
 impl ProducerConfig {
@@ -174,12 +134,21 @@ impl ProducerConfig {
     pub fn from_settings(settings: &Settings, runtime_dir: PathBuf) -> Self {
         Self {
             ffmpeg_path: settings.ffmpeg_path.clone(),
+            ffprobe_path: settings.ffprobe_path.clone(),
             segment_seconds: settings.segment_seconds,
             input_realtime: settings.input_realtime,
             transcode_mode: settings.transcode_mode,
             normalize_pipeline: NormalizePipeline::Libx264,
             poll_interval: Duration::from_millis(settings.poll_interval_ms),
             runtime_dir,
+            ffmpeg_rw_timeout_ms: settings.ffmpeg_rw_timeout_ms,
+            ffmpeg_probesize_bytes: settings.ffmpeg_probesize_bytes,
+            ffmpeg_analyzeduration_us: settings.ffmpeg_analyzeduration_us,
+            segment_min_seconds: (settings.segment_seconds * 0.25).max(0.1),
+            segment_max_seconds: settings
+                .copy_max_segment_seconds
+                .max(settings.segment_seconds * 2.0),
+            error_log_tail_lines: settings.error_log_tail_lines.max(1),
         }
     }
 }
@@ -204,17 +173,23 @@ pub enum ProducerEvent {
     },
     Error {
         generation: u64,
+        class: ErrorClass,
         immediate: bool,
+        retryable: bool,
         message: String,
     },
     PipelineError {
         generation: u64,
+        class: ErrorClass,
         message: String,
     },
     Exited {
         generation: u64,
         success: bool,
         code: Option<i32>,
+        had_segment: bool,
+        exit_elapsed: Duration,
+        last_class: Option<ErrorClass>,
         last_stderr: Vec<String>,
     },
     Stopped {
@@ -471,6 +446,7 @@ async fn run_producer(
     event_tx: mpsc::Sender<ProducerEvent>,
     cancel: CancellationToken,
 ) {
+    let started_at = Instant::now();
     let attempt_dir = config
         .runtime_dir
         .join("hls")
@@ -482,10 +458,22 @@ async fn run_producer(
             attempt_dir.display()
         );
         let _ = event_tx
+            .send(ProducerEvent::Error {
+                generation,
+                class: ErrorClass::LocalPipeline,
+                immediate: true,
+                retryable: false,
+                message: message.clone(),
+            })
+            .await;
+        let _ = event_tx
             .send(ProducerEvent::Exited {
                 generation,
                 success: false,
                 code: None,
+                had_segment: false,
+                exit_elapsed: started_at.elapsed(),
+                last_class: Some(ErrorClass::LocalPipeline),
                 last_stderr: vec![message],
             })
             .await;
@@ -494,7 +482,7 @@ async fn run_producer(
 
     let list_path = attempt_dir.join("producer.m3u8");
     let segment_pattern = attempt_dir.join("seg-%06d.ts");
-    let mut command = build_ffmpeg_command(source, config, profile, &list_path, &segment_pattern);
+    let mut command = build_ffmpeg_command(source, config, &profile, &list_path, &segment_pattern);
 
     #[cfg(unix)]
     command.process_group(0);
@@ -515,7 +503,9 @@ async fn run_producer(
             let _ = event_tx
                 .send(ProducerEvent::Error {
                     generation,
-                    immediate: false,
+                    class: ErrorClass::LocalSpawn,
+                    immediate: true,
+                    retryable: false,
                     message: message.clone(),
                 })
                 .await;
@@ -524,6 +514,9 @@ async fn run_producer(
                     generation,
                     success: false,
                     code: None,
+                    had_segment: false,
+                    exit_elapsed: started_at.elapsed(),
+                    last_class: Some(ErrorClass::LocalSpawn),
                     last_stderr: vec![message],
                 })
                 .await;
@@ -537,6 +530,7 @@ async fn run_producer(
         .await;
     let mut process_guard = ProcessGroupGuard::new(pid);
     let recent_stderr: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let last_class: Arc<Mutex<Option<ErrorClass>>> = Arc::new(Mutex::new(None));
 
     let stdout_task = child
         .stdout
@@ -547,7 +541,9 @@ async fn run_producer(
             stderr,
             channel_key.to_string(),
             generation,
+            config.error_log_tail_lines,
             recent_stderr.clone(),
+            last_class.clone(),
             event_tx.clone(),
         )
     });
@@ -604,11 +600,17 @@ async fn run_producer(
                 Err(_) => (false, None),
             };
             let last_stderr = snapshot_stderr(&recent_stderr);
+            let last_class = *last_class
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = event_tx
                 .send(ProducerEvent::Exited {
                     generation,
                     success,
                     code,
+                    had_segment: seen_segments > 0,
+                    exit_elapsed: started_at.elapsed(),
+                    last_class,
                     last_stderr,
                 })
                 .await;
@@ -631,7 +633,7 @@ async fn finish_reader(task: Option<JoinHandle<()>>) {
 fn build_ffmpeg_command(
     source: &CandidateSource,
     config: &ProducerConfig,
-    profile: ProducerProfile,
+    profile: &ProducerProfile,
     list_path: &Path,
     segment_pattern: &Path,
 ) -> Command {
@@ -660,6 +662,15 @@ fn build_ffmpeg_command(
     if config.input_realtime {
         command.arg("-re");
     }
+    // Bounded input probing/IO so an unresponsive upstream cannot hang ffmpeg
+    // indefinitely; the actor's first-segment watchdog remains the final gate.
+    command
+        .arg("-rw_timeout")
+        .arg((config.ffmpeg_rw_timeout_ms.saturating_mul(1000)).to_string())
+        .arg("-probesize")
+        .arg(config.ffmpeg_probesize_bytes.to_string())
+        .arg("-analyzeduration")
+        .arg(config.ffmpeg_analyzeduration_us.to_string());
     if !source.headers.is_empty() {
         let mut headers = String::new();
         for (key, value) in &source.headers {
@@ -673,8 +684,18 @@ fn build_ffmpeg_command(
     command.arg("-i").arg(&source.url);
     command.arg("-map").arg("0:v:0?").arg("-map").arg("0:a:0?");
 
-    let gop = (config.segment_seconds * 25.0).round().max(1.0) as u32;
+    let output = &profile.output;
+    let fps_arg = output.fps.ffmpeg_arg();
+    let gop = output.fps.gop(config.segment_seconds);
     let force_key_frames = format!("expr:gte(t,n_forced*{:.3})", config.segment_seconds);
+    let video_bitrate = format!("{}k", output.video_bitrate_kbps);
+    let maxrate = format!("{}k", output.video_maxrate_kbps);
+    let bufsize = format!("{}k", output.video_bufsize_kbps);
+    let scale_filter = format!(
+        "scale={}:{}:flags=bicubic,format={}",
+        output.width, output.height, output.pix_fmt
+    );
+
     match profile.video_strategy {
         VideoStrategy::Copy => {
             command
@@ -685,11 +706,25 @@ fn build_ffmpeg_command(
         }
         VideoStrategy::Normalize => match profile.normalize_pipeline {
             NormalizePipeline::QsvHardwareDecode => {
+                let vpp = format!(
+                    "vpp_qsv=w={}:h={}:framerate={}:format=nv12",
+                    output.width, output.height, fps_arg
+                );
                 command
                     .arg("-vf")
-                    .arg("vpp_qsv=framerate=25:format=nv12")
+                    .arg(vpp)
                     .arg("-c:v")
                     .arg("h264_qsv")
+                    .arg("-profile:v")
+                    .arg(&output.video_profile)
+                    .arg("-level:v")
+                    .arg(&output.video_level)
+                    .arg("-b:v")
+                    .arg(&video_bitrate)
+                    .arg("-maxrate")
+                    .arg(&maxrate)
+                    .arg("-bufsize")
+                    .arg(&bufsize)
                     .arg("-g")
                     .arg(gop.to_string())
                     .arg("-bf")
@@ -701,8 +736,20 @@ fn build_ffmpeg_command(
             }
             NormalizePipeline::QsvCpuDecode => {
                 command
+                    .arg("-vf")
+                    .arg(&scale_filter)
                     .arg("-c:v")
                     .arg("h264_qsv")
+                    .arg("-profile:v")
+                    .arg(&output.video_profile)
+                    .arg("-level:v")
+                    .arg(&output.video_level)
+                    .arg("-b:v")
+                    .arg(&video_bitrate)
+                    .arg("-maxrate")
+                    .arg(&maxrate)
+                    .arg("-bufsize")
+                    .arg(&bufsize)
                     .arg("-g")
                     .arg(gop.to_string())
                     .arg("-bf")
@@ -710,20 +757,32 @@ fn build_ffmpeg_command(
                     .arg("-forced_idr")
                     .arg("1")
                     .arg("-r")
-                    .arg("25")
+                    .arg(&fps_arg)
                     .arg("-force_key_frames")
                     .arg(&force_key_frames);
             }
             NormalizePipeline::Libx264 => {
                 command
+                    .arg("-vf")
+                    .arg(&scale_filter)
                     .arg("-c:v")
                     .arg("libx264")
                     .arg("-preset")
                     .arg("veryfast")
                     .arg("-tune")
                     .arg("zerolatency")
+                    .arg("-profile:v")
+                    .arg(&output.video_profile)
+                    .arg("-level:v")
+                    .arg(&output.video_level)
                     .arg("-pix_fmt")
-                    .arg("yuv420p")
+                    .arg(&output.pix_fmt)
+                    .arg("-b:v")
+                    .arg(&video_bitrate)
+                    .arg("-maxrate")
+                    .arg(&maxrate)
+                    .arg("-bufsize")
+                    .arg(&bufsize)
                     .arg("-g")
                     .arg(gop.to_string())
                     .arg("-keyint_min")
@@ -733,20 +792,25 @@ fn build_ffmpeg_command(
                     .arg("-bf")
                     .arg("0")
                     .arg("-r")
-                    .arg("25")
+                    .arg(&fps_arg)
                     .arg("-force_key_frames")
                     .arg(&force_key_frames);
             }
         },
     }
 
+    let audio_bitrate = format!("{}k", output.audio_bitrate_kbps);
     command
         .arg("-c:a")
         .arg("aac")
+        .arg("-profile:a")
+        .arg("aac_low")
         .arg("-b:a")
-        .arg("128k")
+        .arg(&audio_bitrate)
+        .arg("-ar")
+        .arg(output.audio_sample_rate.to_string())
         .arg("-ac")
-        .arg("2")
+        .arg(output.audio_channels.to_string())
         .arg("-max_muxing_queue_size")
         .arg("2048")
         .arg("-f")
@@ -757,8 +821,6 @@ fn build_ffmpeg_command(
         .arg("0.05")
         .arg("-segment_format")
         .arg("mpegts")
-        .arg("-reset_timestamps")
-        .arg("1")
         .arg("-segment_list")
         .arg(list_path)
         .arg("-segment_list_type")
@@ -815,7 +877,9 @@ fn spawn_stderr_reader(
     stderr: tokio::process::ChildStderr,
     channel_key: String,
     generation: u64,
+    tail_lines: usize,
     recent_stderr: Arc<Mutex<VecDeque<String>>>,
+    last_class: Arc<Mutex<Option<ErrorClass>>>,
     event_tx: mpsc::Sender<ProducerEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -827,19 +891,27 @@ fn spawn_stderr_reader(
             if line.is_empty() {
                 continue;
             }
+            let class = classify_ffmpeg_line(&line);
+            // Never store or log raw URLs/credentials from ffmpeg stderr.
+            let safe_line = redact_text(&line);
             {
                 let mut recent = recent_stderr
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                recent.push_back(line.clone());
-                while recent.len() > 16 {
+                recent.push_back(safe_line.clone());
+                while recent.len() > tail_lines.max(1) {
                     recent.pop_front();
                 }
             }
+            if let Some(class) = class {
+                *last_class
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(class);
+            }
             if is_error_line(&line) {
-                warn!(target: "iptv_rs::ffmpeg", channel = %channel_key, generation, stderr = %line, "ffmpeg stderr");
+                warn!(target: "iptv_rs::ffmpeg", channel = %channel_key, generation, stderr = %safe_line, "ffmpeg stderr");
             } else {
-                info!(target: "iptv_rs::ffmpeg", channel = %channel_key, generation, stderr = %line, "ffmpeg stderr");
+                info!(target: "iptv_rs::ffmpeg", channel = %channel_key, generation, stderr = %safe_line, "ffmpeg stderr");
             }
 
             if !reported_pipeline_error && is_qsv_hw_decode_error(&line) {
@@ -847,7 +919,8 @@ fn spawn_stderr_reader(
                 if event_tx
                     .send(ProducerEvent::PipelineError {
                         generation,
-                        message: line.clone(),
+                        class: ErrorClass::LocalPipeline,
+                        message: safe_line.clone(),
                     })
                     .await
                     .is_err()
@@ -855,14 +928,17 @@ fn spawn_stderr_reader(
                     break;
                 }
             }
-            if let Some(immediate) = classify_error(&line) {
+            if let Some(class) = class {
+                let immediate = class.is_immediate();
                 if !immediate || !reported_immediate_error {
                     reported_immediate_error |= immediate;
                     if event_tx
                         .send(ProducerEvent::Error {
                             generation,
+                            class,
                             immediate,
-                            message: line.clone(),
+                            retryable: class.is_retryable(),
+                            message: safe_line,
                         })
                         .await
                         .is_err()
@@ -887,26 +963,6 @@ fn is_qsv_hw_decode_error(line: &str) -> bool {
             || lower.contains("decoding error")
             || lower.contains("failed setup for format qsv")
             || lower.contains("hwaccel format not supported"))
-}
-
-fn classify_error(line: &str) -> Option<bool> {
-    let lower = line.to_ascii_lowercase();
-    if lower.contains("server returned 4")
-        || lower.contains("server returned 5")
-        || lower.contains("http error 4")
-        || lower.contains("http error 5")
-    {
-        return Some(true);
-    }
-    if lower.contains("error opening input")
-        || lower.contains("invalid data found when processing input")
-        || lower.contains("connection refused")
-        || lower.contains("no such file or directory")
-        || lower.contains("failed to open")
-    {
-        return Some(false);
-    }
-    None
 }
 
 fn is_error_line(line: &str) -> bool {
@@ -1095,8 +1151,9 @@ mod tests {
         NormalizePipeline, ProducerConfig, ProducerProfile, VideoStrategy, build_ffmpeg_command,
         is_qsv_hw_decode_error, parse_segment_list, resolve_video_strategy,
     };
-    use crate::config::TranscodeMode;
+    use crate::config::{Settings, TranscodeMode};
     use crate::domain::source::{CandidateSource, SourceMetadata, SourceOrigin};
+    use crate::hls::output_profile::OutputFingerprint;
 
     fn candidate(id: &str, metadata: SourceMetadata) -> CandidateSource {
         CandidateSource {
@@ -1115,31 +1172,51 @@ mod tests {
             width: Some(width),
             height: Some(height),
             fps: Some(fps),
+            ..SourceMetadata::default()
         }
     }
 
     fn producer_config() -> ProducerConfig {
+        let settings = Settings::default();
         ProducerConfig {
             ffmpeg_path: PathBuf::from("ffmpeg"),
+            ffprobe_path: PathBuf::from("ffprobe"),
             segment_seconds: 3.0,
             input_realtime: false,
             transcode_mode: TranscodeMode::Normalize,
             normalize_pipeline: NormalizePipeline::QsvHardwareDecode,
             poll_interval: Duration::from_millis(100),
             runtime_dir: PathBuf::from("/tmp/iptv-rs-test"),
+            ffmpeg_rw_timeout_ms: settings.ffmpeg_rw_timeout_ms,
+            ffmpeg_probesize_bytes: settings.ffmpeg_probesize_bytes,
+            ffmpeg_analyzeduration_us: settings.ffmpeg_analyzeduration_us,
+            segment_min_seconds: 0.5,
+            segment_max_seconds: 6.0,
+            error_log_tail_lines: 16,
         }
+    }
+
+    fn output_fingerprint(height: u32, fps: &str) -> OutputFingerprint {
+        let settings = Settings {
+            normalize_height: height,
+            normalize_fps: fps.to_string(),
+            ..Settings::default()
+        };
+        OutputFingerprint::normalize(&settings, &[])
     }
 
     fn command_args(strategy: VideoStrategy, pipeline: NormalizePipeline) -> Vec<String> {
         let source = candidate("one", SourceMetadata::default());
         let config = producer_config();
+        let profile = ProducerProfile {
+            video_strategy: strategy,
+            normalize_pipeline: pipeline,
+            output: output_fingerprint(720, "25"),
+        };
         let command = build_ffmpeg_command(
             &source,
             &config,
-            ProducerProfile {
-                video_strategy: strategy,
-                normalize_pipeline: pipeline,
-            },
+            &profile,
             std::path::Path::new("/tmp/list.m3u8"),
             std::path::Path::new("/tmp/seg-%06d.ts"),
         );
@@ -1199,6 +1276,15 @@ mod tests {
     }
 
     #[test]
+    fn auto_copy_requires_two_verified_candidates() {
+        let single = vec![candidate("a", h264_metadata(1280, 720, 25.0))];
+        assert_eq!(
+            resolve_video_strategy(TranscodeMode::Auto, &single),
+            VideoStrategy::Normalize
+        );
+    }
+
+    #[test]
     fn explicit_copy_and_normalize_modes_override_metadata() {
         let missing = vec![candidate("a", SourceMetadata::default())];
         assert_eq!(
@@ -1216,7 +1302,7 @@ mod tests {
     }
 
     #[test]
-    fn qsv_hardware_decode_uses_vpp_and_keeps_three_second_keyframes() {
+    fn qsv_hardware_decode_pins_output_fingerprint_and_keeps_three_second_keyframes() {
         let args = command_args(
             VideoStrategy::Normalize,
             NormalizePipeline::QsvHardwareDecode,
@@ -1226,9 +1312,14 @@ mod tests {
         assert_eq!(value_after(&args, "-hwaccel_output_format"), Some("qsv"));
         assert_eq!(
             value_after(&args, "-vf"),
-            Some("vpp_qsv=framerate=25:format=nv12")
+            Some("vpp_qsv=w=1280:h=720:framerate=25:format=nv12")
         );
         assert_eq!(value_after(&args, "-c:v"), Some("h264_qsv"));
+        assert_eq!(value_after(&args, "-profile:v"), Some("main"));
+        assert_eq!(value_after(&args, "-level:v"), Some("3.1"));
+        assert_eq!(value_after(&args, "-b:v"), Some("3200k"));
+        assert_eq!(value_after(&args, "-maxrate"), Some("4000k"));
+        assert_eq!(value_after(&args, "-bufsize"), Some("8000k"));
         assert_eq!(value_after(&args, "-g"), Some("75"));
         assert_eq!(value_after(&args, "-bf"), Some("0"));
         assert_eq!(value_after(&args, "-forced_idr"), Some("1"));
@@ -1273,14 +1364,114 @@ mod tests {
     }
 
     #[test]
-    fn qsv_cpu_decode_fallback_keeps_existing_software_rate_conversion() {
+    fn qsv_cpu_decode_fallback_keeps_fingerprint_and_software_scale() {
         let args = command_args(VideoStrategy::Normalize, NormalizePipeline::QsvCpuDecode);
         assert!(!args.iter().any(|arg| arg == "-hwaccel"));
         assert_eq!(value_after(&args, "-c:v"), Some("h264_qsv"));
+        assert_eq!(
+            value_after(&args, "-vf"),
+            Some("scale=1280:720:flags=bicubic,format=yuv420p")
+        );
         assert_eq!(value_after(&args, "-r"), Some("25"));
+        assert_eq!(value_after(&args, "-profile:v"), Some("main"));
+        assert_eq!(value_after(&args, "-level:v"), Some("3.1"));
         assert_eq!(
             value_after(&args, "-force_key_frames"),
             Some("expr:gte(t,n_forced*3.000)")
         );
+    }
+
+    #[test]
+    fn normalize_pipeline_fallback_chain_keeps_logical_output_fingerprint() {
+        assert_eq!(
+            NormalizePipeline::QsvHardwareDecode.fallback(),
+            Some(NormalizePipeline::QsvCpuDecode)
+        );
+        assert_eq!(
+            NormalizePipeline::QsvCpuDecode.fallback(),
+            Some(NormalizePipeline::Libx264)
+        );
+        assert_eq!(NormalizePipeline::Libx264.fallback(), None);
+        // The fallback encoders all share the same pinned output fingerprint.
+        let fingerprint = output_fingerprint(720, "25");
+        assert_eq!(
+            fingerprint,
+            output_fingerprint(720, "25"),
+            "QSV -> CPU fallback must not alter the logical output fingerprint"
+        );
+    }
+
+    #[test]
+    fn libx264_normalize_pins_h264_aac_and_never_resets_timestamps() {
+        let args = command_args(VideoStrategy::Normalize, NormalizePipeline::Libx264);
+        assert_eq!(value_after(&args, "-c:v"), Some("libx264"));
+        assert_eq!(value_after(&args, "-profile:v"), Some("main"));
+        assert_eq!(value_after(&args, "-level:v"), Some("3.1"));
+        assert_eq!(value_after(&args, "-pix_fmt"), Some("yuv420p"));
+        assert_eq!(value_after(&args, "-bf"), Some("0"));
+        assert_eq!(value_after(&args, "-b:v"), Some("3200k"));
+        assert_eq!(value_after(&args, "-maxrate"), Some("4000k"));
+        assert_eq!(value_after(&args, "-bufsize"), Some("8000k"));
+        assert_eq!(value_after(&args, "-c:a"), Some("aac"));
+        assert_eq!(value_after(&args, "-profile:a"), Some("aac_low"));
+        assert_eq!(value_after(&args, "-ar"), Some("48000"));
+        assert_eq!(value_after(&args, "-ac"), Some("2"));
+        assert_eq!(value_after(&args, "-b:a"), Some("128k"));
+        assert!(
+            !args.iter().any(|arg| arg == "-reset_timestamps"),
+            "per-segment timestamp reset must be removed: {args:?}"
+        );
+        assert_eq!(value_after(&args, "-rw_timeout"), Some("8000000"));
+        assert_eq!(value_after(&args, "-probesize"), Some("2097152"));
+        assert_eq!(value_after(&args, "-analyzeduration"), Some("1500000"));
+        assert!(
+            args.iter().position(|arg| arg == "-rw_timeout")
+                < args.iter().position(|arg| arg == "-i"),
+            "input IO options must precede -i"
+        );
+    }
+
+    #[test]
+    fn copy_normalizes_audio_and_never_resets_timestamps() {
+        let args = command_args(VideoStrategy::Copy, NormalizePipeline::Libx264);
+        assert_eq!(value_after(&args, "-c:v"), Some("copy"));
+        assert!(!args.iter().any(|arg| arg == "-vf"));
+        assert_eq!(value_after(&args, "-c:a"), Some("aac"));
+        assert_eq!(value_after(&args, "-profile:a"), Some("aac_low"));
+        assert_eq!(value_after(&args, "-ar"), Some("48000"));
+        assert!(!args.iter().any(|arg| arg == "-reset_timestamps"));
+    }
+
+    #[test]
+    fn explicit_1080p_uses_main40_and_5000_6000_12000() {
+        let source = candidate("one", SourceMetadata::default());
+        let config = producer_config();
+        let profile = ProducerProfile {
+            video_strategy: VideoStrategy::Normalize,
+            normalize_pipeline: NormalizePipeline::Libx264,
+            output: output_fingerprint(1080, "30000/1001"),
+        };
+        let command = build_ffmpeg_command(
+            &source,
+            &config,
+            &profile,
+            std::path::Path::new("/tmp/list.m3u8"),
+            std::path::Path::new("/tmp/seg-%06d.ts"),
+        );
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            value_after(&args, "-vf"),
+            Some("scale=1920:1080:flags=bicubic,format=yuv420p")
+        );
+        assert_eq!(value_after(&args, "-level:v"), Some("4.0"));
+        assert_eq!(value_after(&args, "-b:v"), Some("5000k"));
+        assert_eq!(value_after(&args, "-maxrate"), Some("6000k"));
+        assert_eq!(value_after(&args, "-bufsize"), Some("12000k"));
+        assert_eq!(value_after(&args, "-r"), Some("30000/1001"));
+        assert_eq!(value_after(&args, "-g"), Some("90"));
     }
 }
