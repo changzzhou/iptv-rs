@@ -9,7 +9,7 @@ use chrono_tz::Tz;
 
 use anyhow::{Context, Result, bail};
 
-use super::{Settings, TranscodeMode, UpdateMode};
+use super::{HlsProfile, Settings, TranscodeMode, UpdateMode};
 
 pub(super) fn apply_ini(settings: &mut Settings, path: &Path) -> Result<()> {
     if !path.exists() {
@@ -19,6 +19,15 @@ pub(super) fn apply_ini(settings: &mut Settings, path: &Path) -> Result<()> {
         .with_context(|| format!("failed to read legacy config {}", path.display()))?;
     let values = parse_settings_section(&text)
         .with_context(|| format!("invalid legacy config {}", path.display()))?;
+
+    if let Some(value) = values.get("hls_profile") {
+        settings.hls_profile = HlsProfile::parse(value)?;
+        if settings.hls_profile == HlsProfile::Compat {
+            settings.apply_compat_profile();
+        } else {
+            settings.apply_tv_fast_profile();
+        }
+    }
 
     if let Some(value) = values.get("rtmp_idle_timeout") {
         settings.idle_seconds = parse_f64(value, "rtmp_idle_timeout")?;
@@ -73,6 +82,89 @@ pub(super) fn apply_ini(settings: &mut Settings, path: &Path) -> Result<()> {
     }
     if let Some(value) = values.get("logo_legacy_external") {
         settings.logo_legacy_external = parse_bool(value, "logo_legacy_external")?;
+    }
+    // Optional Gate A keys; legacy INI files without them keep the loaded
+    // profile defaults, preserving existing behavior.
+    if let Some(value) = values.get("segment_seconds") {
+        settings.segment_seconds = parse_f64(value, "segment_seconds")?;
+    }
+    if let Some(value) = values.get("holdback_seconds") {
+        settings.holdback_seconds = parse_f64(value, "holdback_seconds")?;
+    }
+    if let Some(value) = values.get("startup_min_segments") {
+        settings.startup_min_segments = parse_usize(value, "startup_min_segments")?;
+    }
+    if let Some(value) = values.get("startup_holdback_seconds") {
+        settings.startup_holdback_seconds = parse_f64(value, "startup_holdback_seconds")?;
+    }
+    if let Some(value) = values.get("startup_min_publishable_segments") {
+        settings.startup_min_publishable_segments =
+            parse_usize(value, "startup_min_publishable_segments")?;
+    }
+    if let Some(value) = values.get("failed_session_retention_seconds") {
+        settings.failed_session_retention_seconds =
+            parse_f64(value, "failed_session_retention_seconds")?;
+    }
+    if let Some(value) = values.get("normalize_height") {
+        settings.normalize_height = parse_usize(value, "normalize_height")? as u32;
+    }
+    if let Some(value) = values.get("normalize_fps") {
+        settings.normalize_fps = value.trim().to_string();
+    }
+    if let Some(value) = values.get("copy_min_verified_candidates") {
+        settings.copy_min_verified_candidates =
+            parse_usize(value, "copy_min_verified_candidates")?;
+    }
+    if let Some(value) = values.get("copy_max_segment_seconds") {
+        settings.copy_max_segment_seconds = parse_f64(value, "copy_max_segment_seconds")?;
+    }
+    if let Some(value) = values.get("copy_validate_first_segment") {
+        settings.copy_validate_first_segment = parse_bool(value, "copy_validate_first_segment")?;
+    }
+    if let Some(value) = values.get("discontinuity_on_session_start") {
+        settings.discontinuity_on_session_start =
+            parse_bool(value, "discontinuity_on_session_start")?;
+    }
+    if let Some(value) = values.get("persist_sequence_state") {
+        settings.persist_sequence_state = parse_bool(value, "persist_sequence_state")?;
+    }
+    if let Some(value) = values.get("sequence_reservation_block") {
+        settings.sequence_reservation_block = value
+            .trim()
+            .parse::<u64>()
+            .with_context(|| "sequence_reservation_block must be an integer")?;
+    }
+    if let Some(value) = values.get("reconnect_grace_min_seconds") {
+        settings.reconnect_grace_min_seconds = parse_f64(value, "reconnect_grace_min_seconds")?;
+    }
+    if let Some(value) = values.get("reconnect_grace_max_seconds") {
+        settings.reconnect_grace_max_seconds = parse_f64(value, "reconnect_grace_max_seconds")?;
+    }
+    if let Some(value) = values.get("source_recovery_deadline_seconds") {
+        settings.source_recovery_deadline_seconds =
+            parse_f64(value, "source_recovery_deadline_seconds")?;
+    }
+    if let Some(value) = values.get("same_source_retries") {
+        settings.same_source_retries = parse_usize(value, "same_source_retries")?;
+    }
+    if let Some(value) = values.get("failed_idle_retry_initial_seconds") {
+        settings.failed_idle_retry_initial_seconds =
+            parse_f64(value, "failed_idle_retry_initial_seconds")?;
+    }
+    if let Some(value) = values.get("failed_idle_retry_max_seconds") {
+        settings.failed_idle_retry_max_seconds = parse_f64(value, "failed_idle_retry_max_seconds")?;
+    }
+    if let Some(value) = values.get("playlist_wait_seconds") {
+        settings.playlist_wait_seconds = parse_f64(value, "playlist_wait_seconds")?;
+    }
+    if let Some(value) = values.get("segment_cache_control") {
+        settings.segment_cache_control = value.trim().to_string();
+    }
+    if let Some(value) = values.get("playlist_cache_control") {
+        settings.playlist_cache_control = value.trim().to_string();
+    }
+    if let Some(value) = values.get("capacity_returns_503") {
+        settings.capacity_returns_503 = parse_bool(value, "capacity_returns_503")?;
     }
     Ok(())
 }

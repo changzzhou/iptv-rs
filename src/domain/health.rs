@@ -19,6 +19,11 @@ pub enum SwitchReason {
     OverdueLowBuffer,
     SoftScore,
     SoftDelivery,
+    OutputFingerprintMismatch,
+    OutputFingerprintUnknown,
+    ProbeFailed,
+    LocalFallbackExhausted,
+    NoUsableCopyCandidate,
 }
 
 impl fmt::Display for SwitchReason {
@@ -31,6 +36,11 @@ impl fmt::Display for SwitchReason {
             Self::OverdueLowBuffer => "overdue_low_buffer",
             Self::SoftScore => "soft_score",
             Self::SoftDelivery => "soft_delivery",
+            Self::OutputFingerprintMismatch => "output_fingerprint_mismatch",
+            Self::OutputFingerprintUnknown => "output_fingerprint_unknown",
+            Self::ProbeFailed => "probe_failed",
+            Self::LocalFallbackExhausted => "local_fallback_exhausted",
+            Self::NoUsableCopyCandidate => "no_usable_copy_candidate",
         })
     }
 }
@@ -449,15 +459,34 @@ impl SourceBackoff {
         self.frozen_until.is_some_and(|until| now < until)
     }
 
+    /// Clears the failure streak after a successful first segment.
+    pub fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.frozen_until = None;
+    }
+
     /// Returns the number of consecutive failures.
     pub fn consecutive_failures(&self) -> u32 {
         self.consecutive_failures
     }
 
-    /// Clears the failure streak after a successful first segment.
-    pub fn reset(&mut self) {
-        self.consecutive_failures = 0;
+    /// Clears only the freeze window (used by FailedIdle background recovery
+    /// so its own 2s..300s backoff is not blocked by a longer source cooldown).
+    pub fn clear_freeze(&mut self) {
         self.frozen_until = None;
+    }
+
+    /// Records a failure with an explicit cap, used by FailedIdle recovery so
+    /// its backoff never exceeds the configured FailedIdle ceiling.
+    pub fn record_failure_capped(&mut self, now: Instant, cap_seconds: f64) -> Duration {
+        let duration = self.record_failure(now);
+        let cap = Duration::from_secs_f64(cap_seconds.max(0.0));
+        if duration > cap {
+            self.frozen_until = Some(now + cap);
+            cap
+        } else {
+            duration
+        }
     }
 }
 

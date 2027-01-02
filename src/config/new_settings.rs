@@ -10,7 +10,7 @@ use serde::Deserialize;
 use super::compat::{
     normalize_public_url, parse_bool, parse_f64, parse_time_zone, parse_update_times, parse_usize,
 };
-use super::{Settings, TranscodeMode, UpdateMode};
+use super::{HlsProfile, Settings, TranscodeMode, UpdateMode};
 
 #[derive(Debug, Clone, Default)]
 pub struct CliOverrides {
@@ -52,9 +52,12 @@ struct TomlSettings {
 
 #[derive(Debug, Deserialize, Default)]
 struct HlsSection {
+    profile: Option<String>,
     segment_seconds: Option<f64>,
     holdback_seconds: Option<f64>,
     startup_min_segments: Option<usize>,
+    startup_min_publishable_segments: Option<usize>,
+    startup_holdback_seconds: Option<f64>,
     playlist_window_seconds: Option<f64>,
     idle_seconds: Option<f64>,
     max_active_producers: Option<usize>,
@@ -63,8 +66,40 @@ struct HlsSection {
     max_auto_switches: Option<usize>,
     auto_switch_window_seconds: Option<f64>,
     segment_retention_seconds: Option<f64>,
+    failed_session_retention_seconds: Option<f64>,
+    persist_sequence_state: Option<bool>,
+    sequence_reservation_block: Option<u64>,
+    state_dir: Option<String>,
     transcode_mode: Option<String>,
     qsv_hw_decode: Option<bool>,
+    normalize_height: Option<u32>,
+    normalize_fps: Option<String>,
+    target_audio_codec: Option<String>,
+    target_audio_rate: Option<u32>,
+    target_audio_channels: Option<u8>,
+    target_audio_bitrate_kbps: Option<u32>,
+    copy_validate_first_segment: Option<bool>,
+    copy_max_segment_seconds: Option<f64>,
+    copy_min_verified_candidates: Option<usize>,
+    discontinuity_on_session_start: Option<bool>,
+    reconnect_grace_min_seconds: Option<f64>,
+    reconnect_grace_max_seconds: Option<f64>,
+    reconnect_grace_startup_budget_seconds: Option<f64>,
+    source_recovery_deadline_seconds: Option<f64>,
+    same_source_retries: Option<usize>,
+    retry_backoff_initial_ms: Option<u64>,
+    retry_backoff_multiplier: Option<f64>,
+    retry_backoff_max_ms: Option<u64>,
+    retry_jitter_pct: Option<f64>,
+    failed_idle_retry_initial_seconds: Option<f64>,
+    failed_idle_retry_max_seconds: Option<f64>,
+    failed_idle_retry_jitter_pct: Option<f64>,
+    stable_reset_seconds: Option<f64>,
+    playlist_wait_seconds: Option<f64>,
+    playlist_cache_control: Option<String>,
+    segment_cache_control: Option<String>,
+    retry_after_seconds: Option<u64>,
+    capacity_returns_503: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -82,6 +117,12 @@ struct RuntimeSection {
     input_realtime: Option<bool>,
     poll_interval_ms: Option<u64>,
     startup_timeout_seconds: Option<f64>,
+    upstream_connect_timeout_seconds: Option<f64>,
+    upstream_read_timeout_seconds: Option<f64>,
+    ffmpeg_rw_timeout_ms: Option<u64>,
+    ffmpeg_probesize_bytes: Option<u64>,
+    ffmpeg_analyzeduration_us: Option<u64>,
+    error_log_tail_lines: Option<usize>,
 }
 
 pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
@@ -93,6 +134,14 @@ pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
     let parsed: TomlSettings =
         toml::from_str(&text).with_context(|| format!("invalid TOML in {}", path.display()))?;
     if let Some(hls) = parsed.hls {
+        if let Some(profile) = hls.profile.as_deref() {
+            settings.hls_profile = HlsProfile::parse(profile)?;
+            if settings.hls_profile == HlsProfile::Compat {
+                settings.apply_compat_profile();
+            } else {
+                settings.apply_tv_fast_profile();
+            }
+        }
         set_if_some(&mut settings.segment_seconds, hls.segment_seconds);
         set_if_some(&mut settings.holdback_seconds, hls.holdback_seconds);
         set_if_some(&mut settings.startup_min_segments, hls.startup_min_segments);
@@ -121,6 +170,107 @@ pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
             settings.transcode_mode = TranscodeMode::parse(&value)?;
         }
         set_if_some(&mut settings.qsv_hw_decode, hls.qsv_hw_decode);
+        set_if_some(
+            &mut settings.startup_min_publishable_segments,
+            hls.startup_min_publishable_segments,
+        );
+        set_if_some(
+            &mut settings.startup_holdback_seconds,
+            hls.startup_holdback_seconds,
+        );
+        set_if_some(
+            &mut settings.failed_session_retention_seconds,
+            hls.failed_session_retention_seconds,
+        );
+        set_if_some(&mut settings.persist_sequence_state, hls.persist_sequence_state);
+        set_if_some(
+            &mut settings.sequence_reservation_block,
+            hls.sequence_reservation_block,
+        );
+        if let Some(value) = hls.state_dir {
+            settings.state_dir = Some(value.into());
+        }
+        set_if_some(&mut settings.normalize_height, hls.normalize_height);
+        if let Some(value) = hls.normalize_fps {
+            settings.normalize_fps = value;
+        }
+        if let Some(value) = hls.target_audio_codec {
+            settings.target_audio_codec = value;
+        }
+        set_if_some(&mut settings.target_audio_rate, hls.target_audio_rate);
+        set_if_some(&mut settings.target_audio_channels, hls.target_audio_channels);
+        set_if_some(
+            &mut settings.target_audio_bitrate_kbps,
+            hls.target_audio_bitrate_kbps,
+        );
+        set_if_some(
+            &mut settings.copy_validate_first_segment,
+            hls.copy_validate_first_segment,
+        );
+        set_if_some(
+            &mut settings.copy_max_segment_seconds,
+            hls.copy_max_segment_seconds,
+        );
+        set_if_some(
+            &mut settings.copy_min_verified_candidates,
+            hls.copy_min_verified_candidates,
+        );
+        set_if_some(
+            &mut settings.discontinuity_on_session_start,
+            hls.discontinuity_on_session_start,
+        );
+        set_if_some(
+            &mut settings.reconnect_grace_min_seconds,
+            hls.reconnect_grace_min_seconds,
+        );
+        set_if_some(
+            &mut settings.reconnect_grace_max_seconds,
+            hls.reconnect_grace_max_seconds,
+        );
+        set_if_some(
+            &mut settings.reconnect_grace_startup_budget_seconds,
+            hls.reconnect_grace_startup_budget_seconds,
+        );
+        set_if_some(
+            &mut settings.source_recovery_deadline_seconds,
+            hls.source_recovery_deadline_seconds,
+        );
+        set_if_some(&mut settings.same_source_retries, hls.same_source_retries);
+        set_if_some(
+            &mut settings.retry_backoff_initial_ms,
+            hls.retry_backoff_initial_ms,
+        );
+        set_if_some(
+            &mut settings.retry_backoff_multiplier,
+            hls.retry_backoff_multiplier,
+        );
+        set_if_some(&mut settings.retry_backoff_max_ms, hls.retry_backoff_max_ms);
+        set_if_some(&mut settings.retry_jitter_pct, hls.retry_jitter_pct);
+        set_if_some(
+            &mut settings.failed_idle_retry_initial_seconds,
+            hls.failed_idle_retry_initial_seconds,
+        );
+        set_if_some(
+            &mut settings.failed_idle_retry_max_seconds,
+            hls.failed_idle_retry_max_seconds,
+        );
+        set_if_some(
+            &mut settings.failed_idle_retry_jitter_pct,
+            hls.failed_idle_retry_jitter_pct,
+        );
+        set_if_some(&mut settings.stable_reset_seconds, hls.stable_reset_seconds);
+        set_if_some(&mut settings.playlist_wait_seconds, hls.playlist_wait_seconds);
+        if let Some(value) = hls.playlist_cache_control {
+            settings.playlist_cache_control = value;
+        }
+        if let Some(value) = hls.segment_cache_control {
+            settings.segment_cache_control = value;
+        }
+        set_if_some(&mut settings.retry_after_seconds, hls.retry_after_seconds);
+        set_if_some(
+            &mut settings.capacity_returns_503,
+            hls.capacity_returns_503,
+        );
     }
     if let Some(health) = parsed.health {
         set_if_some(
@@ -150,11 +300,43 @@ pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
             &mut settings.startup_timeout_seconds,
             runtime.startup_timeout_seconds,
         );
+        set_if_some(
+            &mut settings.upstream_connect_timeout_seconds,
+            runtime.upstream_connect_timeout_seconds,
+        );
+        set_if_some(
+            &mut settings.upstream_read_timeout_seconds,
+            runtime.upstream_read_timeout_seconds,
+        );
+        set_if_some(
+            &mut settings.ffmpeg_rw_timeout_ms,
+            runtime.ffmpeg_rw_timeout_ms,
+        );
+        set_if_some(
+            &mut settings.ffmpeg_probesize_bytes,
+            runtime.ffmpeg_probesize_bytes,
+        );
+        set_if_some(
+            &mut settings.ffmpeg_analyzeduration_us,
+            runtime.ffmpeg_analyzeduration_us,
+        );
+        set_if_some(
+            &mut settings.error_log_tail_lines,
+            runtime.error_log_tail_lines,
+        );
     }
     Ok(())
 }
 
 pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
+    if let Some(value) = non_empty_env("IPTV_RS_HLS_PROFILE").or_else(|| non_empty_env("HLS_PROFILE")) {
+        settings.hls_profile = HlsProfile::parse(&value)?;
+        if settings.hls_profile == HlsProfile::Compat {
+            settings.apply_compat_profile();
+        } else {
+            settings.apply_tv_fast_profile();
+        }
+    }
     apply_short_env_aliases(settings)?;
     if let Some(value) = non_empty_env("RTMP_IDLE_TIMEOUT") {
         settings.idle_seconds = parse_f64(&value, "RTMP_IDLE_TIMEOUT")?;
@@ -302,6 +484,204 @@ pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
         &mut settings.logo_legacy_external,
     )?;
 
+    env_f64(
+        "IPTV_RS_STARTUP_HOLDBACK_SECONDS",
+        "startup_holdback_seconds",
+        &mut settings.startup_holdback_seconds,
+    )?;
+    env_usize(
+        "IPTV_RS_STARTUP_MIN_PUBLISHABLE_SEGMENTS",
+        "startup_min_publishable_segments",
+        &mut settings.startup_min_publishable_segments,
+    )?;
+    env_f64(
+        "IPTV_RS_FAILED_SESSION_RETENTION_SECONDS",
+        "failed_session_retention_seconds",
+        &mut settings.failed_session_retention_seconds,
+    )?;
+    env_bool(
+        "IPTV_RS_PERSIST_SEQUENCE_STATE",
+        "persist_sequence_state",
+        &mut settings.persist_sequence_state,
+    )?;
+    env_u64_env(
+        "IPTV_RS_SEQUENCE_RESERVATION_BLOCK",
+        "sequence_reservation_block",
+        &mut settings.sequence_reservation_block,
+    )?;
+    env_optional_path("IPTV_RS_STATE_DIR", &mut settings.state_dir)?;
+    if let Some(value) = non_empty_env("IPTV_RS_NORMALIZE_HEIGHT") {
+        settings.normalize_height = value
+            .trim()
+            .parse::<u32>()
+            .with_context(|| format!("IPTV_RS_NORMALIZE_HEIGHT must be an integer, got {value:?}"))?;
+    }
+    if let Some(value) = non_empty_env("IPTV_RS_NORMALIZE_FPS") {
+        settings.normalize_fps = value.trim().to_string();
+    }
+    if let Some(value) = non_empty_env("IPTV_RS_TARGET_AUDIO_CODEC") {
+        settings.target_audio_codec = value.trim().to_string();
+    }
+    if let Some(value) = non_empty_env("IPTV_RS_TARGET_AUDIO_RATE") {
+        settings.target_audio_rate = value
+            .trim()
+            .parse::<u32>()
+            .with_context(|| format!("IPTV_RS_TARGET_AUDIO_RATE must be an integer, got {value:?}"))?;
+    }
+    if let Some(value) = non_empty_env("IPTV_RS_TARGET_AUDIO_CHANNELS") {
+        settings.target_audio_channels = value
+            .trim()
+            .parse::<u8>()
+            .with_context(|| format!("IPTV_RS_TARGET_AUDIO_CHANNELS must be an integer, got {value:?}"))?;
+    }
+    if let Some(value) = non_empty_env("IPTV_RS_TARGET_AUDIO_BITRATE_KBPS") {
+        settings.target_audio_bitrate_kbps = value
+            .trim()
+            .parse::<u32>()
+            .with_context(|| format!("IPTV_RS_TARGET_AUDIO_BITRATE_KBPS must be an integer, got {value:?}"))?;
+    }
+    env_bool(
+        "IPTV_RS_COPY_VALIDATE_FIRST_SEGMENT",
+        "copy_validate_first_segment",
+        &mut settings.copy_validate_first_segment,
+    )?;
+    env_f64(
+        "IPTV_RS_COPY_MAX_SEGMENT_SECONDS",
+        "copy_max_segment_seconds",
+        &mut settings.copy_max_segment_seconds,
+    )?;
+    env_usize(
+        "IPTV_RS_COPY_MIN_VERIFIED_CANDIDATES",
+        "copy_min_verified_candidates",
+        &mut settings.copy_min_verified_candidates,
+    )?;
+    env_bool(
+        "IPTV_RS_DISCONTINUITY_ON_SESSION_START",
+        "discontinuity_on_session_start",
+        &mut settings.discontinuity_on_session_start,
+    )?;
+    env_f64(
+        "IPTV_RS_RECONNECT_GRACE_MIN_SECONDS",
+        "reconnect_grace_min_seconds",
+        &mut settings.reconnect_grace_min_seconds,
+    )?;
+    env_f64(
+        "IPTV_RS_RECONNECT_GRACE_MAX_SECONDS",
+        "reconnect_grace_max_seconds",
+        &mut settings.reconnect_grace_max_seconds,
+    )?;
+    env_f64(
+        "IPTV_RS_RECONNECT_GRACE_STARTUP_BUDGET_SECONDS",
+        "reconnect_grace_startup_budget_seconds",
+        &mut settings.reconnect_grace_startup_budget_seconds,
+    )?;
+    env_f64(
+        "IPTV_RS_SOURCE_RECOVERY_DEADLINE_SECONDS",
+        "source_recovery_deadline_seconds",
+        &mut settings.source_recovery_deadline_seconds,
+    )?;
+    env_usize(
+        "IPTV_RS_SAME_SOURCE_RETRIES",
+        "same_source_retries",
+        &mut settings.same_source_retries,
+    )?;
+    if let Some(value) = non_empty_env("IPTV_RS_RETRY_BACKOFF_INITIAL_MS") {
+        settings.retry_backoff_initial_ms = value
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("IPTV_RS_RETRY_BACKOFF_INITIAL_MS must be an integer, got {value:?}"))?;
+    }
+    env_f64(
+        "IPTV_RS_RETRY_BACKOFF_MULTIPLIER",
+        "retry_backoff_multiplier",
+        &mut settings.retry_backoff_multiplier,
+    )?;
+    if let Some(value) = non_empty_env("IPTV_RS_RETRY_BACKOFF_MAX_MS") {
+        settings.retry_backoff_max_ms = value
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("IPTV_RS_RETRY_BACKOFF_MAX_MS must be an integer, got {value:?}"))?;
+    }
+    env_f64(
+        "IPTV_RS_RETRY_JITTER_PCT",
+        "retry_jitter_pct",
+        &mut settings.retry_jitter_pct,
+    )?;
+    env_f64(
+        "IPTV_RS_FAILED_IDLE_RETRY_INITIAL_SECONDS",
+        "failed_idle_retry_initial_seconds",
+        &mut settings.failed_idle_retry_initial_seconds,
+    )?;
+    env_f64(
+        "IPTV_RS_FAILED_IDLE_RETRY_MAX_SECONDS",
+        "failed_idle_retry_max_seconds",
+        &mut settings.failed_idle_retry_max_seconds,
+    )?;
+    env_f64(
+        "IPTV_RS_FAILED_IDLE_RETRY_JITTER_PCT",
+        "failed_idle_retry_jitter_pct",
+        &mut settings.failed_idle_retry_jitter_pct,
+    )?;
+    env_f64(
+        "IPTV_RS_STABLE_RESET_SECONDS",
+        "stable_reset_seconds",
+        &mut settings.stable_reset_seconds,
+    )?;
+    env_f64(
+        "IPTV_RS_PLAYLIST_WAIT_SECONDS",
+        "playlist_wait_seconds",
+        &mut settings.playlist_wait_seconds,
+    )?;
+    if let Some(value) = non_empty_env("IPTV_RS_PLAYLIST_CACHE_CONTROL") {
+        settings.playlist_cache_control = value.trim().to_string();
+    }
+    if let Some(value) = non_empty_env("IPTV_RS_SEGMENT_CACHE_CONTROL") {
+        settings.segment_cache_control = value.trim().to_string();
+    }
+    if let Some(value) = non_empty_env("IPTV_RS_RETRY_AFTER_SECONDS") {
+        settings.retry_after_seconds = value
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("IPTV_RS_RETRY_AFTER_SECONDS must be an integer, got {value:?}"))?;
+    }
+    env_bool(
+        "IPTV_RS_CAPACITY_RETURNS_503",
+        "capacity_returns_503",
+        &mut settings.capacity_returns_503,
+    )?;
+    env_f64(
+        "IPTV_RS_UPSTREAM_CONNECT_TIMEOUT_SECONDS",
+        "upstream_connect_timeout_seconds",
+        &mut settings.upstream_connect_timeout_seconds,
+    )?;
+    env_f64(
+        "IPTV_RS_UPSTREAM_READ_TIMEOUT_SECONDS",
+        "upstream_read_timeout_seconds",
+        &mut settings.upstream_read_timeout_seconds,
+    )?;
+    if let Some(value) = non_empty_env("IPTV_RS_FFMPEG_RW_TIMEOUT_MS") {
+        settings.ffmpeg_rw_timeout_ms = value
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("IPTV_RS_FFMPEG_RW_TIMEOUT_MS must be an integer, got {value:?}"))?;
+    }
+    if let Some(value) = non_empty_env("IPTV_RS_FFMPEG_PROBESIZE_BYTES") {
+        settings.ffmpeg_probesize_bytes = value
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("IPTV_RS_FFMPEG_PROBESIZE_BYTES must be an integer, got {value:?}"))?;
+    }
+    if let Some(value) = non_empty_env("IPTV_RS_FFMPEG_ANALYZEDURATION_US") {
+        settings.ffmpeg_analyzeduration_us = value
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("IPTV_RS_FFMPEG_ANALYZEDURATION_US must be an integer, got {value:?}"))?;
+    }
+    env_usize(
+        "IPTV_RS_ERROR_LOG_TAIL_LINES",
+        "error_log_tail_lines",
+        &mut settings.error_log_tail_lines,
+    )?;
     if let Some(value) =
         non_empty_env("IPTV_RS_TRANSCODE_MODE").or_else(|| non_empty_env("RTMP_TRANSCODE_MODE"))
     {
