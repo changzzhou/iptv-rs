@@ -35,6 +35,8 @@ services:
       - /output
       - --config-dir
       - /config
+      # 0.0.0.0 由应用显式展开为单 socket 双栈监听 [::]:28001（IPV6_V6ONLY=0），
+      # IPv4（含 127.0.0.1 健康检查）与 IPv6 都可访问；无需改启动参数。
       - --listen
       - 0.0.0.0:28001
       - --public-url

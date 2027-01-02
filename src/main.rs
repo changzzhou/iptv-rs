@@ -5,11 +5,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use iptv_rs::app::{AppState, serve_with_shutdown, shutdown_signal};
+use iptv_rs::app::{AppState, bind_listener, serve_with_shutdown, shutdown_signal};
 use iptv_rs::catalog::Catalog;
 use iptv_rs::catalog::probe::probe_catalog;
 use iptv_rs::compat::ids::stable_result_id;
@@ -262,9 +261,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let max_streams = settings.max_streams;
     let catalog_channels = catalog.channels().len();
     let catalog_candidates = catalog.candidate_count();
-    let listener = TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("failed to bind listen address {listen}"))?;
+    let listener = bind_listener(listen).await?;
     let state = AppState::new(settings, catalog).await?;
     info!(
         %listen,
