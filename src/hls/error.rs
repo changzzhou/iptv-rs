@@ -444,6 +444,114 @@ impl HttpProbeResult {
     }
 }
 
+/// Maximum prefix read by the independent HTTP probe. A valid HLS playlist
+/// starts with `#EXTM3U`; reading more than this cannot change the verdict and
+/// would let an unbounded/chunked upstream grow memory.
+pub const PROBE_PREFIX_MAX_BYTES: usize = 64 * 1024;
+
+/// Error returned by the bounded streaming body reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LimitedBodyError {
+    /// The response declared or streamed more than the hard byte cap.
+    TooLarge,
+    /// The deadline elapsed before the body completed.
+    Timeout,
+    /// The connection failed while reading.
+    Transport,
+}
+
+/// Streams a response body into memory while enforcing a hard byte cap.
+///
+/// `Content-Length` is only an early-reject optimization: chunked responses or
+/// responses without a length are capped while reading, so a hostile upstream
+/// cannot make the relay allocate an unbounded body before checking the limit.
+pub(crate) async fn read_response_limited(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<u8>, LimitedBodyError> {
+    let deadline = deadline.map(tokio::time::Instant::from_std);
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(LimitedBodyError::TooLarge);
+    }
+    let mut body = Vec::new();
+    loop {
+        let chunk = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, response.chunk()).await {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(_)) => return Err(LimitedBodyError::Transport),
+                Err(_) => return Err(LimitedBodyError::Timeout),
+            },
+            None => response
+                .chunk()
+                .await
+                .map_err(|_| LimitedBodyError::Transport)?,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        let next_len = body
+            .len()
+            .checked_add(chunk.len())
+            .ok_or(LimitedBodyError::TooLarge)?;
+        if next_len > max_bytes {
+            return Err(LimitedBodyError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn prefix_is_hls_playlist(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with("#EXTM3U")
+}
+
+/// Reads only a bounded prefix of a response to decide whether it starts with
+/// `#EXTM3U`. The response is dropped as soon as the prefix is known (or the
+/// prefix cap is reached), so chunked/long responses are never fully read.
+async fn probe_prefix_is_hls_playlist(
+    response: &mut reqwest::Response,
+) -> Result<bool, LimitedBodyError> {
+    let mut body = Vec::with_capacity(1024);
+    loop {
+        let chunk = response.chunk().await.map_err(|error| {
+            if error.is_timeout() {
+                LimitedBodyError::Timeout
+            } else {
+                LimitedBodyError::Transport
+            }
+        })?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        let remaining = PROBE_PREFIX_MAX_BYTES.saturating_sub(body.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(chunk.len());
+        body.extend_from_slice(&chunk[..take]);
+        if prefix_is_hls_playlist(&body) {
+            return Ok(true);
+        }
+        if body.len() >= PROBE_PREFIX_MAX_BYTES {
+            break;
+        }
+    }
+    Ok(prefix_is_hls_playlist(&body))
+}
+
 /// Runs an independent HTTP/HLS classification probe against a candidate URL.
 ///
 /// It never returns the URL or headers in the result, so callers cannot leak
@@ -465,7 +573,7 @@ pub async fn probe_source_http(
     for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
     }
-    let response = match request.send().await {
+    let mut response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
             if error.is_timeout() {
@@ -497,20 +605,18 @@ pub async fn probe_source_http(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok());
     if (200..300).contains(&status) {
-        // 200 without an HLS body is a fake-online/error page, not a healthy
-        // source.
-        let body = match response.bytes().await {
-            Ok(body) => body,
-            Err(error) if error.is_timeout() => {
+        // 200 without an HLS prefix is a fake-online/error page, not a healthy
+        // source. Only a bounded prefix is read: never buffer the full body.
+        let looks_like_hls = match probe_prefix_is_hls_playlist(&mut response).await {
+            Ok(looks_like_hls) => looks_like_hls,
+            Err(LimitedBodyError::Timeout) => {
                 return HttpProbeResult::failed(ErrorClass::ReadTimeout, Some(status));
             }
-            Err(_) => {
+            Err(LimitedBodyError::TooLarge | LimitedBodyError::Transport) => {
                 return HttpProbeResult::failed(ErrorClass::ConnectionReset, Some(status));
             }
         };
-        let prefix = String::from_utf8_lossy(&body);
-        let trimmed = prefix.trim_start_matches('\u{feff}').trim_start();
-        if trimmed.starts_with("#EXTM3U") {
+        if looks_like_hls {
             return HttpProbeResult {
                 class: None,
                 status: Some(status),
@@ -543,6 +649,9 @@ pub async fn probe_source_http(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
     use super::{
         ErrorAction, ErrorClass, FailedIdlePolicy, RetryPolicy, classify_ffmpeg_line, jittered_ms,
     };
@@ -640,5 +749,110 @@ mod tests {
         assert_eq!(jittered_ms(1000, 20.0, 0.0), 800);
         assert_eq!(jittered_ms(1000, 20.0, 1.0), 1200);
         assert_eq!(jittered_ms(0, 20.0, 0.5), 0);
+    }
+
+    async fn spawn_streaming_response(
+        prefix: &'static [u8],
+        total_body_bytes: usize,
+        chunk_delay: Duration,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let written = Arc::new(AtomicU64::new(0));
+        let written_task = written.clone();
+        let handle = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nConnection: close\r\n\r\n";
+            if socket.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            written_task.fetch_add(header.len() as u64, Ordering::SeqCst);
+            if socket.write_all(prefix).await.is_err() {
+                return;
+            }
+            written_task.fetch_add(prefix.len() as u64, Ordering::SeqCst);
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut sent = 0usize;
+            while sent < total_body_bytes {
+                if socket.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                written_task.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+                sent += chunk.len();
+                if !chunk_delay.is_zero() {
+                    tokio::time::sleep(chunk_delay).await;
+                }
+            }
+        });
+        (format!("http://{addr}/live.m3u8"), written, handle)
+    }
+
+    #[tokio::test]
+    async fn probe_streams_only_a_bounded_prefix_for_chunked_huge_body() {
+        use std::sync::atomic::Ordering;
+
+        // 32 MiB at 5ms per 64 KiB chunk would take ~2.5s if fully read: the
+        // probe must return as soon as `#EXTM3U` is seen and never read the
+        // whole chunked/length-less response.
+        let (url, written, server) =
+            spawn_streaming_response(b"#EXTM3U\n", 32 * 1024 * 1024, Duration::from_millis(5))
+                .await;
+        let started = std::time::Instant::now();
+        let result = super::probe_source_http(&url, &BTreeMap::new(), Duration::from_secs(5)).await;
+        let elapsed = started.elapsed();
+        server.abort();
+        assert!(
+            result.hls_playlist,
+            "prefix must classify as HLS: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "probe waited for the full chunked body: {elapsed:?}"
+        );
+        assert!(
+            written.load(Ordering::SeqCst) < 8 * 1024 * 1024,
+            "probe read too much of the chunked body: {} bytes",
+            written.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_non_playlist_chunked_body_after_prefix_cap() {
+        use std::sync::atomic::Ordering;
+
+        let (url, written, server) = spawn_streaming_response(
+            b"<html>error page</html>\n",
+            32 * 1024 * 1024,
+            Duration::from_millis(5),
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let result = super::probe_source_http(&url, &BTreeMap::new(), Duration::from_secs(5)).await;
+        let elapsed = started.elapsed();
+        server.abort();
+        assert!(!result.hls_playlist);
+        assert_eq!(result.class, Some(ErrorClass::InvalidPlaylist));
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "probe waited for the full chunked body: {elapsed:?}"
+        );
+        assert!(
+            written.load(Ordering::SeqCst) < 8 * 1024 * 1024,
+            "probe read too much of the chunked body: {} bytes",
+            written.load(Ordering::SeqCst)
+        );
     }
 }

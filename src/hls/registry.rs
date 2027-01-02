@@ -91,6 +91,53 @@ pub struct Registry {
     inner: Arc<RegistryInner>,
 }
 
+/// RAII guard for actors spawned during one catalog swap. If the swap fails
+/// part-way through, every newly created actor is shut down (releasing its
+/// sequence-state flock) instead of being left running and unreachable. The
+/// synchronous `Drop` abort is a last-resort fallback if cleanup cannot run.
+struct SpawnedActorGuard {
+    handles: Vec<Arc<ChannelHandle>>,
+    armed: bool,
+}
+
+impl SpawnedActorGuard {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn push(&mut self, handle: Arc<ChannelHandle>) {
+        if self.armed {
+            self.handles.push(handle);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.handles.clear();
+    }
+
+    async fn cleanup(&mut self) {
+        let handles = std::mem::take(&mut self.handles);
+        for handle in handles {
+            handle.shutdown().await;
+        }
+        self.armed = false;
+    }
+}
+
+impl Drop for SpawnedActorGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for handle in self.handles.drain(..) {
+                handle.abort();
+            }
+        }
+    }
+}
+
 impl Registry {
     /// Builds all channel actors and the global producer budget.
     pub async fn new(settings: Settings, catalog: Catalog) -> Result<Self> {
@@ -616,80 +663,93 @@ impl Registry {
         let mut reused: Vec<Arc<ChannelHandle>> = Vec::new();
         let mut hot_updated = 0usize;
         let mut spawned = 0usize;
+        let mut spawn_guard = SpawnedActorGuard::new();
 
-        for channel in catalog.channels() {
-            let key = channel.key.clone();
-            let actor_id = actor_id_for(&catalog, &key);
-            channel_order.push(key.clone());
-            let old_same_key = old_channels.get(&key).cloned();
-            let old_actor_id_same_key = old_actor_ids.get(&key).cloned();
-            // Match by immutable actor id first so a rename/recategorization
-            // keeps the same actor and sequence state; fall back to legacy key
-            // matching for channels without a canonical channel_id.
-            let existing = old_actors
-                .get(&actor_id)
-                .cloned()
-                .or_else(|| old_same_key.clone())
-                .or_else(|| {
-                    old_retained
-                        .iter()
-                        .find(|retained| retained.actor_id == actor_id || retained.key == key)
-                        .map(|retained| retained.handle.clone())
-                });
-            if let Some(handle) = existing {
-                let identity_matches = old_actors
+        let spawn_result: Result<()> = async {
+            for channel in catalog.channels() {
+                let key = channel.key.clone();
+                let actor_id = actor_id_for(&catalog, &key);
+                channel_order.push(key.clone());
+                let old_same_key = old_channels.get(&key).cloned();
+                let old_actor_id_same_key = old_actor_ids.get(&key).cloned();
+                // Match by immutable actor id first so a rename/recategorization
+                // keeps the same actor and sequence state; fall back to legacy key
+                // matching for channels without a canonical channel_id.
+                let existing = old_actors
                     .get(&actor_id)
-                    .is_some_and(|old| Arc::ptr_eq(old, &handle))
-                    || old_actor_id_same_key.as_deref() == Some(actor_id.as_str());
-                let unchanged = identity_matches
-                    && old_same_key
-                        .as_ref()
+                    .cloned()
+                    .or_else(|| old_same_key.clone())
+                    .or_else(|| {
+                        old_retained
+                            .iter()
+                            .find(|retained| retained.actor_id == actor_id || retained.key == key)
+                            .map(|retained| retained.handle.clone())
+                    });
+                if let Some(handle) = existing {
+                    let identity_matches = old_actors
+                        .get(&actor_id)
                         .is_some_and(|old| Arc::ptr_eq(old, &handle))
-                    && old_catalog
-                        .channel(&key)
-                        .is_some_and(|old| same_channel_definition(old, channel));
-                if unchanged {
-                    reused.push(handle.clone());
-                    channels.insert(key.clone(), handle.clone());
-                    actor_ids.insert(key, actor_id.clone());
-                    actors.insert(actor_id, handle);
-                    continue;
+                        || old_actor_id_same_key.as_deref() == Some(actor_id.as_str());
+                    let unchanged = identity_matches
+                        && old_same_key
+                            .as_ref()
+                            .is_some_and(|old| Arc::ptr_eq(old, &handle))
+                        && old_catalog
+                            .channel(&key)
+                            .is_some_and(|old| same_channel_definition(old, channel));
+                    if unchanged {
+                        reused.push(handle.clone());
+                        channels.insert(key.clone(), handle.clone());
+                        actor_ids.insert(key, actor_id.clone());
+                        actors.insert(actor_id, handle);
+                        continue;
+                    }
+                    // Hot update: apply the new candidate pool/key in place
+                    // without cancelling a running producer or resetting
+                    // sequence/grace/recovery state.
+                    if handle.update_channel(channel.clone()).await {
+                        hot_updated += 1;
+                        reused.push(handle.clone());
+                        channels.insert(key.clone(), handle.clone());
+                        actor_ids.insert(key, actor_id.clone());
+                        actors.insert(actor_id, handle);
+                        continue;
+                    }
+                    to_shutdown.push(handle);
                 }
-                // Hot update: apply the new candidate pool/key in place
-                // without cancelling a running producer or resetting
-                // sequence/grace/recovery state.
-                if handle.update_channel(channel.clone()).await {
-                    hot_updated += 1;
-                    reused.push(handle.clone());
-                    channels.insert(key.clone(), handle.clone());
-                    actor_ids.insert(key, actor_id.clone());
-                    actors.insert(actor_id, handle);
-                    continue;
+                if let Some(previous) = old_same_key
+                    && !to_shutdown
+                        .iter()
+                        .any(|existing| Arc::ptr_eq(existing, &previous))
+                {
+                    to_shutdown.push(previous);
                 }
-                to_shutdown.push(handle);
+                let handle = spawn_channel_actor(
+                    channel.clone(),
+                    actor_id.clone(),
+                    self.inner.settings.clone(),
+                    self.inner.producer_config.clone(),
+                    self.inner.budget.clone(),
+                    self.inner.segments.clone(),
+                )
+                .await?;
+                spawn_guard.push(handle.clone());
+                spawned += 1;
+                reused.push(handle.clone());
+                channels.insert(key.clone(), handle.clone());
+                actor_ids.insert(key, actor_id.clone());
+                actors.insert(actor_id, handle);
             }
-            if let Some(previous) = old_same_key
-                && !to_shutdown
-                    .iter()
-                    .any(|existing| Arc::ptr_eq(existing, &previous))
-            {
-                to_shutdown.push(previous);
-            }
-            let handle = spawn_channel_actor(
-                channel.clone(),
-                actor_id.clone(),
-                self.inner.settings.clone(),
-                self.inner.producer_config.clone(),
-                self.inner.budget.clone(),
-                self.inner.segments.clone(),
-            )
-            .await?;
-            spawned += 1;
-            reused.push(handle.clone());
-            channels.insert(key.clone(), handle.clone());
-            actor_ids.insert(key, actor_id.clone());
-            actors.insert(actor_id, handle);
+            Ok(())
         }
+        .await;
+        if let Err(error) = spawn_result {
+            // Deterministically shut down every actor spawned before the
+            // failure so no unreferenced actor keeps its sequence lock alive.
+            spawn_guard.cleanup().await;
+            return Err(error);
+        }
+        spawn_guard.disarm();
 
         let was_reused =
             |handle: &Arc<ChannelHandle>| reused.iter().any(|used| Arc::ptr_eq(used, handle));

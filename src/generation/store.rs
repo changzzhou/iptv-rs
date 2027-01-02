@@ -446,6 +446,21 @@ pub fn commit_generation(
         dir: final_dir.clone(),
         fallback_from: None,
     };
+    // Pre-commit secret validation: every candidate `secret_ref` and every
+    // mirrored placeholder must resolve before the immutable pointer moves.
+    // A missing secret fails the commit while the previous generation (and
+    // pointer) remain untouched — never expose a half-finished generation.
+    let expected = match validate_generation_secret_refs(&target, secrets)
+        .and_then(|()| expected_mirror_files(&target, secrets))
+    {
+        Ok(expected) => expected,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&final_dir);
+            return Err(error).context(
+                "generation references secrets missing from the secret store; refusing to commit",
+            );
+        }
+    };
     let mut tracked: BTreeSet<String> = target
         .manifest
         .mirror
@@ -486,7 +501,6 @@ pub fn commit_generation(
 
     // 4. Mirror top-level files, write the reload marker, self-check.
     let mirror_result = (|| -> Result<Vec<String>> {
-        let expected = expected_mirror_files(&target, secrets)?;
         install_mirrors(output_dir, &target.manifest, &expected)?;
         write_reload_marker_sync(output_dir, &draft.run_id)?;
         verify_mirrors(output_dir, &expected)?;
@@ -496,6 +510,9 @@ pub fn commit_generation(
             bail!("post-commit pointer self-check failed");
         }
         verify_generation(output_dir, &draft.run_id)?;
+        // Post-commit secret_ref verification against the on-disk store.
+        let committed_secrets = load_secrets_for_generation(output_dir, &target)?;
+        validate_generation_secret_refs(&target, &committed_secrets)?;
         Ok(expected.keys().cloned().collect())
     })();
     let mirrored_files = match mirror_result {
@@ -1281,7 +1298,7 @@ fn nanos() -> u128 {
         .map_or(0, |duration| duration.as_nanos())
 }
 
-struct OutputLock {
+pub(crate) struct OutputLock {
     file: File,
 }
 
@@ -1320,6 +1337,14 @@ impl Drop for OutputLock {
             }
         }
     }
+}
+
+/// Cross-process update lock covering identity/secrets read-modify-write and
+/// the generation commit. This is deliberately a separate lock file from the
+/// short-lived `.commit.lock` used by commit/rollback, so update runs are
+/// serialized end to end without re-entering the same flock.
+pub(crate) fn acquire_update_lock(output_dir: &Path) -> Result<OutputLock> {
+    OutputLock::acquire(&output_dir.join(".update.lock"))
 }
 
 /// Reads the content of a file inside a generation, if present.

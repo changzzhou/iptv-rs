@@ -326,7 +326,7 @@ impl Default for Settings {
             failed_idle_retry_max_seconds: 300.0,
             failed_idle_retry_jitter_pct: 20.0,
             stable_reset_seconds: 60.0,
-            playlist_wait_seconds: 1.5,
+            playlist_wait_seconds: 10.0,
             upstream_connect_timeout_seconds: 3.0,
             upstream_read_timeout_seconds: 8.0,
             ffmpeg_rw_timeout_ms: 8000,
@@ -437,7 +437,11 @@ impl Settings {
         self.same_source_retries = 3;
         self.failed_idle_retry_initial_seconds = 2.0;
         self.failed_idle_retry_max_seconds = 300.0;
-        self.playlist_wait_seconds = 1.5;
+        // Cold first play needs ffmpeg startup + two 2s segments (plus a
+        // possible one-shot pipeline fallback); 1.5s returned 503 on every
+        // cold /hls request. Keep the wait bounded but long enough for a
+        // healthy first playlist to become publishable.
+        self.playlist_wait_seconds = 10.0;
         self.startup_timeout_seconds = 20.0;
         self.copy_min_verified_candidates = 2;
         self.discontinuity_on_session_start = true;
@@ -850,7 +854,11 @@ mod tests {
         assert_eq!(settings.retry_backoff_initial_ms, 500);
         assert!((settings.failed_idle_retry_initial_seconds - 2.0).abs() < f64::EPSILON);
         assert!((settings.failed_idle_retry_max_seconds - 300.0).abs() < f64::EPSILON);
-        assert!((settings.playlist_wait_seconds - 1.5).abs() < f64::EPSILON);
+        assert!((settings.playlist_wait_seconds - 10.0).abs() < f64::EPSILON);
+        assert!(
+            settings.playlist_wait_seconds >= settings.segment_seconds * 2.0,
+            "tv_fast cold start must wait for at least two segments"
+        );
         assert_eq!(settings.retry_after_seconds, 2);
         assert!(settings.capacity_returns_503);
         assert_eq!(

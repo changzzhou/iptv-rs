@@ -158,23 +158,45 @@ fn ambiguous_cases_go_to_pending_instead_of_merging_or_minting() {
     let directory = tempdir().expect("temp dir");
     let output = directory.path().join("output");
 
-    // 1. Same URL on two completely unknown channels: neither may be minted.
+    // 1. Same URL on two completely unknown channels: both channels stay
+    //    independent and receive their own canonical channel id; the shared
+    //    URL is still recorded as an ambiguity hint.
     let same_url = vec![
         observation("A", "频道甲", &["shared-id"], &["shared-url-hash"]),
         observation("B", "频道乙", &["shared-id"], &["shared-url-hash"]),
     ];
     let result = IdentityRegistry::apply_update(&output, &same_url).expect("shared url");
-    assert_eq!(result.channel_id_for(&same_url[0].channel_key), None);
-    assert_eq!(result.channel_id_for(&same_url[1].channel_key), None);
-    assert!(result.newly_minted.is_empty());
-    assert!(
-        result
-            .pending
-            .iter()
-            .any(|pending| pending.kind == PendingKind::SameUrlMultiChannel)
+    let first_id = result
+        .channel_id_for(&same_url[0].channel_key)
+        .expect("first shared-url channel id")
+        .to_string();
+    let second_id = result
+        .channel_id_for(&same_url[1].channel_key)
+        .expect("second shared-url channel id")
+        .to_string();
+    assert_ne!(
+        first_id, second_id,
+        "shared URL channels must stay distinct"
     );
+    assert_eq!(result.newly_minted.len(), 2);
+    assert!(result.pending.iter().any(|pending| {
+        pending.kind == PendingKind::SameUrlMultiChannel
+            && pending.observed_channel_key == same_url[0].channel_key
+    }));
     let registry = IdentityRegistry::load_for_output(&output).expect("load");
-    assert!(registry.channels().is_empty());
+    assert_eq!(registry.channels().len(), 2);
+    assert!(
+        registry
+            .channels()
+            .iter()
+            .any(|record| record.channel_id == first_id)
+    );
+    assert!(
+        registry
+            .channels()
+            .iter()
+            .any(|record| record.channel_id == second_id)
+    );
 
     // 2. Duplicate names without shared URLs: pending, no mint.
     let duplicate = vec![
@@ -994,4 +1016,243 @@ async fn alias_table_conflict_keeps_phoenix_channels_independent() {
 
 fn stable_result_id_plain(url: &str) -> String {
     iptv_rs::compat::ids::stable_result_id(url, Vec::<(String, Option<String>)>::new())
+}
+
+#[test]
+fn shared_url_and_headers_keep_both_channels_in_catalog_and_hls_listing() {
+    use iptv_rs::domain::channel::ChannelDefinition;
+
+    let directory = tempdir().expect("temp dir");
+    let output = directory.path().join("output");
+    let runtime = directory.path().join("runtime");
+    fs::create_dir_all(&output).expect("output dir");
+
+    let mut config = UpdateConfig::default();
+    config.output_dir = output.clone();
+    config.runtime_dir = Some(runtime.clone());
+    config.public_url = "http://home.lan:28000".to_string();
+    config.open_epg = false;
+    config.open_m3u_result = true;
+    config.open_rtmp = true;
+    config.open_update_time = false;
+    config.logo_url = String::new();
+    config.open_headers = false;
+
+    // 凤凰中文 and 凤凰卫视 share URL + headers (same stable_result_id); the
+    // alias table also maps the display primary to 凤凰中文, while the owner
+    // decision keeps the two template channels independent identities.
+    let shared_url = "http://example.invalid/fhzw.m3u8";
+    let mut shared_headers = BTreeMap::new();
+    shared_headers.insert("User-Agent".to_string(), "PhoenixUA/1.0".to_string());
+    let mut shared_candidate = UpdateCandidate::new(
+        shared_url,
+        shared_headers.clone(),
+        SourceOrigin::Local,
+        None,
+        0,
+    );
+    shared_candidate.tested = true;
+    shared_candidate.valid = true;
+    shared_candidate.selected = true;
+    shared_candidate.output_order = Some(0);
+    shared_candidate.status = TestStatus::Valid;
+    let shared_id = shared_candidate.id.clone();
+
+    let mut zw_candidates = vec![shared_candidate.clone()];
+    let mut own_zw = UpdateCandidate::new(
+        "http://example.invalid/fhzw-own.m3u8",
+        shared_headers.clone(),
+        SourceOrigin::Local,
+        None,
+        1,
+    );
+    own_zw.tested = true;
+    own_zw.valid = true;
+    own_zw.selected = true;
+    own_zw.output_order = Some(1);
+    own_zw.status = TestStatus::Valid;
+    zw_candidates.push(own_zw);
+
+    let ws_candidates = vec![shared_candidate];
+
+    let mut zw_plan = plan("卫视", "凤凰中文", None, zw_candidates);
+    zw_plan.primary = "凤凰中文".to_string();
+    zw_plan.normalized = "凤凰中文".to_string();
+    let mut ws_plan = plan("卫视", "凤凰卫视", None, ws_candidates);
+    ws_plan.primary = "凤凰中文".to_string();
+    ws_plan.normalized = "凤凰中文".to_string();
+
+    let mut channels = vec![zw_plan, ws_plan];
+    let runtime_handle = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime_handle.block_on(async {
+        iptv_rs::update::output::write_outputs(
+            &config,
+            "run-shared-url",
+            "2027-01-02 00:00:00",
+            &mut channels,
+            &[],
+            &[],
+        )
+        .await
+        .expect("write outputs with shared URL+headers");
+    });
+
+    let zw_id = channels[0]
+        .channel_id
+        .clone()
+        .expect("凤凰中文 canonical id");
+    let ws_id = channels[1]
+        .channel_id
+        .clone()
+        .expect("凤凰卫视 canonical id");
+    assert_ne!(zw_id, ws_id, "shared URL must not merge channel ids");
+
+    // The catalog must retain candidates for both channels (channel-scoped
+    // dedupe only) even though the legacy candidate id is shared.
+    let zw_key = iptv_rs::domain::channel::ChannelKey::from_names("卫视", "凤凰中文");
+    let ws_key = iptv_rs::domain::channel::ChannelKey::from_names("卫视", "凤凰卫视");
+    let catalog = Catalog::load(&output, None).expect("load catalog");
+    assert_eq!(
+        catalog
+            .channel(&zw_key)
+            .expect("凤凰中文 channel")
+            .candidates
+            .len(),
+        2,
+        "凤凰中文 must keep its shared + own candidates"
+    );
+    assert_eq!(
+        catalog
+            .channel(&ws_key)
+            .expect("凤凰卫视 channel")
+            .candidates
+            .len(),
+        1,
+        "凤凰卫视 must keep the shared candidate instead of being dropped"
+    );
+    assert_eq!(catalog.channel_id_for_key(&zw_key), Some(zw_id.as_str()));
+    assert_eq!(catalog.channel_id_for_key(&ws_key), Some(ws_id.as_str()));
+
+    // Both canonical routes resolve unambiguously to their own channel.
+    let zw_resolved = catalog
+        .resolve_channel(&zw_id)
+        .expect("凤凰中文 canonical route");
+    assert_eq!(zw_resolved.channel_key, zw_key);
+    assert!(!zw_resolved.ambiguous && !zw_resolved.rejected);
+    let ws_resolved = catalog
+        .resolve_channel(&ws_id)
+        .expect("凤凰卫视 canonical route");
+    assert_eq!(ws_resolved.channel_key, ws_key);
+    assert!(!ws_resolved.ambiguous && !ws_resolved.rejected);
+    // The shared legacy candidate id remains marked ambiguous for callers.
+    let legacy_resolved = catalog
+        .resolve_channel(&shared_id)
+        .expect("shared legacy id resolves first mapping");
+    assert!(legacy_resolved.ambiguous);
+    assert_eq!(legacy_resolved.affected_channel_ids.len(), 2);
+
+    // Direct Catalog::from_channels must also keep both channels.
+    let definition = |name: &str| ChannelDefinition {
+        key: iptv_rs::domain::channel::ChannelKey::from_names("卫视", name),
+        name: name.to_string(),
+        category: "卫视".to_string(),
+        candidates: vec![iptv_rs::domain::source::CandidateSource {
+            id: shared_id.clone(),
+            url: shared_url.to_string(),
+            headers: shared_headers.clone(),
+            origin: SourceOrigin::Local,
+            metadata: SourceMetadata::default(),
+        }],
+    };
+    let direct = Catalog::from_channels(vec![definition("凤凰中文"), definition("凤凰卫视")]);
+    assert_eq!(
+        direct.channel(&zw_key).expect("direct zw").candidates.len(),
+        1
+    );
+    assert_eq!(
+        direct.channel(&ws_key).expect("direct ws").candidates.len(),
+        1
+    );
+    assert!(direct.is_legacy_id_ambiguous(&shared_id));
+
+    // hls.m3u / hls.txt must contain both channels via canonical URLs, never
+    // the shared legacy URL that could only route to the first channel.
+    let hls_m3u = fs::read_to_string(output.join("hls.m3u")).expect("hls.m3u");
+    assert!(
+        hls_m3u.contains(&format!("http://home.lan:28000/hls/{zw_id}.m3u8")),
+        "凤凰中文 missing from hls.m3u: {hls_m3u}"
+    );
+    assert!(
+        hls_m3u.contains(&format!("http://home.lan:28000/hls/{ws_id}.m3u8")),
+        "凤凰卫视 missing from hls.m3u: {hls_m3u}"
+    );
+    assert!(hls_m3u.contains("凤凰中文"));
+    assert!(hls_m3u.contains("凤凰卫视"));
+    assert!(
+        !hls_m3u.contains(&format!("/hls/{shared_id}.m3u8")),
+        "shared legacy URL must not be emitted in hls.m3u: {hls_m3u}"
+    );
+    let hls_txt = fs::read_to_string(output.join("hls.txt")).expect("hls.txt");
+    assert!(hls_txt.contains("凤凰中文"));
+    assert!(hls_txt.contains("凤凰卫视"));
+    assert!(!hls_txt.contains(&format!("/hls/{shared_id}.m3u8")));
+
+    // The committed pool and the runtime catalog agree for both channels.
+    let pool = catalog.full_pool().expect("full pool");
+    let pool_zw = pool
+        .channels
+        .iter()
+        .find(|channel| channel.name == "凤凰中文")
+        .expect("pool 凤凰中文");
+    let pool_ws = pool
+        .channels
+        .iter()
+        .find(|channel| channel.name == "凤凰卫视")
+        .expect("pool 凤凰卫视");
+    assert_eq!(pool_zw.candidates.len(), 2);
+    assert_eq!(pool_ws.candidates.len(), 1);
+    assert_eq!(pool_zw.channel_id.as_deref(), Some(zw_id.as_str()));
+    assert_eq!(pool_ws.channel_id.as_deref(), Some(ws_id.as_str()));
+
+    // Real registry resolution (same layer HTTP uses) maps both canonical ids
+    // to distinct actor handles.
+    let settings = Settings {
+        output_dir: output.clone(),
+        runtime_dir: Some(runtime),
+        ..Settings::default()
+    };
+    let runtime_handle = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime_handle.block_on(async {
+        let registry = Registry::new(settings, catalog).await.expect("registry");
+        let zw_handle = registry.channel(&zw_key).expect("凤凰中文 actor");
+        let ws_handle = registry.channel(&ws_key).expect("凤凰卫视 actor");
+        assert_ne!(zw_handle.actor_id(), ws_handle.actor_id());
+        assert_eq!(
+            registry
+                .catalog()
+                .channel(&zw_key)
+                .expect("zw catalog")
+                .candidates
+                .len(),
+            2
+        );
+        assert_eq!(
+            registry
+                .catalog()
+                .channel(&ws_key)
+                .expect("ws catalog")
+                .candidates
+                .len(),
+            1
+        );
+        assert!(registry.resolve(&zw_id).is_some());
+        assert!(registry.resolve(&ws_id).is_some());
+        registry.shutdown_all().await;
+    });
 }

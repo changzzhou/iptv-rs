@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -256,14 +256,24 @@ pub async fn detect_normalize_pipeline(settings: &Settings) -> NormalizePipeline
         return NormalizePipeline::Libx264;
     };
 
+    let fingerprint = OutputFingerprint::normalize(settings, &[]);
     if settings.qsv_hw_decode {
-        if qsv_decode_smoke(&settings.ffmpeg_path, &encoded_sample).await {
+        if qsv_decode_smoke(
+            &settings.ffmpeg_path,
+            &settings.ffprobe_path,
+            &encoded_sample,
+            &fingerprint,
+            settings.segment_seconds,
+        )
+        .await
+        {
             info!(
                 encoder = "h264_qsv",
                 pipeline = "qsv_hw_decode",
                 hardware_decode = true,
                 filter = "vpp_qsv",
-                "normalize pipeline selected after decode+encode smoke test"
+                fps = %fingerprint.fps,
+                "normalize pipeline selected after decode+encode fingerprint smoke test"
             );
             return NormalizePipeline::QsvHardwareDecode;
         }
@@ -271,7 +281,7 @@ pub async fn detect_normalize_pipeline(settings: &Settings) -> NormalizePipeline
             encoder = "h264_qsv",
             pipeline = "qsv_cpu_decode",
             hardware_decode = false,
-            "QSV hardware decode smoke test failed; using CPU decode + QSV encode"
+            "QSV hardware decode smoke test failed or its output did not match the normalize fingerprint; using CPU decode + QSV encode"
         );
     } else {
         info!(
@@ -349,55 +359,89 @@ async fn qsv_encode_smoke(ffmpeg_path: &Path) -> Option<Vec<u8>> {
     }
 }
 
-async fn qsv_decode_smoke(ffmpeg_path: &Path, sample: &[u8]) -> bool {
-    let attempt = async {
-        let mut child = Command::new(ffmpeg_path)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-init_hw_device",
-                "qsv=hw",
-                "-hwaccel",
-                "qsv",
-                "-hwaccel_output_format",
-                "qsv",
-                "-f",
-                "h264",
-                "-i",
-                "pipe:0",
-                "-vf",
-                "vpp_qsv=framerate=25:format=nv12",
-                "-c:v",
-                "h264_qsv",
-                "-g",
-                "25",
-                "-bf",
-                "0",
-                "-forced_idr",
-                "1",
-                "-f",
-                "null",
-                "-",
-            ])
-            .stdin(Stdio::piped())
+async fn qsv_decode_smoke(
+    ffmpeg_path: &Path,
+    ffprobe_path: &Path,
+    sample: &[u8],
+    fingerprint: &OutputFingerprint,
+    segment_seconds: f64,
+) -> bool {
+    use crate::hls::ts_validate::probe_segment;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SMOKE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "iptv-rs-qsv-decode-smoke-{}-{}",
+        std::process::id(),
+        SMOKE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    if tokio::fs::create_dir_all(&directory).await.is_err() {
+        return false;
+    }
+    let input = directory.join("sample.h264");
+    let output = directory.join("smoke.ts");
+
+    let passed = async {
+        tokio::fs::write(&input, sample).await.ok()?;
+        let mut command = Command::new(ffmpeg_path);
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-y",
+            "-init_hw_device",
+            "qsv=hw",
+            "-hwaccel",
+            "qsv",
+            "-hwaccel_output_format",
+            "qsv",
+            "-f",
+            "h264",
+            "-i",
+        ]);
+        command.arg(&input);
+        command.args(["-map", "0:v:0"]);
+        // Exercise the exact hardware-decode + VPP + encoder argument path used
+        // by normalize producers, including the explicit output frame rate.
+        append_normalize_video_args(
+            &mut command,
+            fingerprint,
+            NormalizePipeline::QsvHardwareDecode,
+            segment_seconds,
+        );
+        command.args(["-an", "-f", "mpegts"]).arg(&output);
+        command
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut stdin = child.stdin.take().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing qsv smoke stdin")
-        })?;
-        stdin.write_all(sample).await?;
-        drop(stdin);
-        let output = child.wait_with_output().await?;
-        Ok::<bool, std::io::Error>(output.status.success())
-    };
-    matches!(
-        tokio::time::timeout(Duration::from_secs(5), attempt).await,
-        Ok(Ok(true))
-    )
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let status = tokio::time::timeout(Duration::from_secs(8), command.status())
+            .await
+            .ok()?
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        let probe = probe_segment(ffprobe_path, &output, Duration::from_secs(5))
+            .await
+            .ok()?;
+        match probe.check_video_normalize(fingerprint) {
+            Ok(()) => Some(()),
+            Err(detail) => {
+                debug!(
+                    %detail,
+                    pipeline = "qsv_hw_decode",
+                    "QSV hardware decode smoke output does not match the pinned normalize fingerprint"
+                );
+                None
+            }
+        }
+    }
+    .await;
+
+    let _ = tokio::fs::remove_dir_all(&directory).await;
+    passed.is_some()
 }
 
 /// Spawns one ffmpeg producer and its manifest/stderr/progress supervisors.
@@ -685,16 +729,6 @@ fn build_ffmpeg_command(
     command.arg("-map").arg("0:v:0?").arg("-map").arg("0:a:0?");
 
     let output = &profile.output;
-    let fps_arg = output.fps.ffmpeg_arg();
-    let gop = output.fps.gop(config.segment_seconds);
-    let force_key_frames = format!("expr:gte(t,n_forced*{:.3})", config.segment_seconds);
-    let video_bitrate = format!("{}k", output.video_bitrate_kbps);
-    let maxrate = format!("{}k", output.video_maxrate_kbps);
-    let bufsize = format!("{}k", output.video_bufsize_kbps);
-    let scale_filter = format!(
-        "scale={}:{}:flags=bicubic,format={}",
-        output.width, output.height, output.pix_fmt
-    );
 
     match profile.video_strategy {
         VideoStrategy::Copy => {
@@ -704,99 +738,14 @@ fn build_ffmpeg_command(
                 .arg("-bsf:v")
                 .arg("dump_extra");
         }
-        VideoStrategy::Normalize => match profile.normalize_pipeline {
-            NormalizePipeline::QsvHardwareDecode => {
-                let vpp = format!(
-                    "vpp_qsv=w={}:h={}:framerate={}:format=nv12",
-                    output.width, output.height, fps_arg
-                );
-                command
-                    .arg("-vf")
-                    .arg(vpp)
-                    .arg("-c:v")
-                    .arg("h264_qsv")
-                    .arg("-profile:v")
-                    .arg(&output.video_profile)
-                    .arg("-level:v")
-                    .arg(&output.video_level)
-                    .arg("-b:v")
-                    .arg(&video_bitrate)
-                    .arg("-maxrate")
-                    .arg(&maxrate)
-                    .arg("-bufsize")
-                    .arg(&bufsize)
-                    .arg("-g")
-                    .arg(gop.to_string())
-                    .arg("-bf")
-                    .arg("0")
-                    .arg("-forced_idr")
-                    .arg("1")
-                    .arg("-force_key_frames")
-                    .arg(&force_key_frames);
-            }
-            NormalizePipeline::QsvCpuDecode => {
-                command
-                    .arg("-vf")
-                    .arg(&scale_filter)
-                    .arg("-c:v")
-                    .arg("h264_qsv")
-                    .arg("-profile:v")
-                    .arg(&output.video_profile)
-                    .arg("-level:v")
-                    .arg(&output.video_level)
-                    .arg("-b:v")
-                    .arg(&video_bitrate)
-                    .arg("-maxrate")
-                    .arg(&maxrate)
-                    .arg("-bufsize")
-                    .arg(&bufsize)
-                    .arg("-g")
-                    .arg(gop.to_string())
-                    .arg("-bf")
-                    .arg("0")
-                    .arg("-forced_idr")
-                    .arg("1")
-                    .arg("-r")
-                    .arg(&fps_arg)
-                    .arg("-force_key_frames")
-                    .arg(&force_key_frames);
-            }
-            NormalizePipeline::Libx264 => {
-                command
-                    .arg("-vf")
-                    .arg(&scale_filter)
-                    .arg("-c:v")
-                    .arg("libx264")
-                    .arg("-preset")
-                    .arg("veryfast")
-                    .arg("-tune")
-                    .arg("zerolatency")
-                    .arg("-profile:v")
-                    .arg(&output.video_profile)
-                    .arg("-level:v")
-                    .arg(&output.video_level)
-                    .arg("-pix_fmt")
-                    .arg(&output.pix_fmt)
-                    .arg("-b:v")
-                    .arg(&video_bitrate)
-                    .arg("-maxrate")
-                    .arg(&maxrate)
-                    .arg("-bufsize")
-                    .arg(&bufsize)
-                    .arg("-g")
-                    .arg(gop.to_string())
-                    .arg("-keyint_min")
-                    .arg(gop.to_string())
-                    .arg("-sc_threshold")
-                    .arg("0")
-                    .arg("-bf")
-                    .arg("0")
-                    .arg("-r")
-                    .arg(&fps_arg)
-                    .arg("-force_key_frames")
-                    .arg(&force_key_frames);
-            }
-        },
+        VideoStrategy::Normalize => {
+            append_normalize_video_args(
+                &mut command,
+                output,
+                profile.normalize_pipeline,
+                config.segment_seconds,
+            );
+        }
     }
 
     let audio_bitrate = format!("{}k", output.audio_bitrate_kbps);
@@ -833,6 +782,126 @@ fn build_ffmpeg_command(
         .arg("0")
         .arg(segment_pattern);
     command
+}
+
+/// Appends the pinned normalize video filter + encoder arguments. Shared by
+/// real producers and the QSV fingerprint smoke test so the smoke test cannot
+/// drift from the production pipeline.
+fn append_normalize_video_args(
+    command: &mut Command,
+    output: &OutputFingerprint,
+    pipeline: NormalizePipeline,
+    segment_seconds: f64,
+) {
+    let fps_arg = output.fps.ffmpeg_arg();
+    let gop = output.fps.gop(segment_seconds);
+    let force_key_frames = format!("expr:gte(t,n_forced*{segment_seconds:.3})");
+    let video_bitrate = format!("{}k", output.video_bitrate_kbps);
+    let maxrate = format!("{}k", output.video_maxrate_kbps);
+    let bufsize = format!("{}k", output.video_bufsize_kbps);
+    let scale_filter = format!(
+        "scale={}:{}:flags=bicubic,format={}",
+        output.width, output.height, output.pix_fmt
+    );
+    match pipeline {
+        NormalizePipeline::QsvHardwareDecode => {
+            let vpp = format!(
+                "vpp_qsv=w={}:h={}:framerate={}:format=nv12",
+                output.width, output.height, fps_arg
+            );
+            command
+                .arg("-vf")
+                .arg(vpp)
+                .arg("-c:v")
+                .arg("h264_qsv")
+                .arg("-profile:v")
+                .arg(&output.video_profile)
+                .arg("-level:v")
+                .arg(&output.video_level)
+                .arg("-b:v")
+                .arg(&video_bitrate)
+                .arg("-maxrate")
+                .arg(&maxrate)
+                .arg("-bufsize")
+                .arg(&bufsize)
+                .arg("-g")
+                .arg(gop.to_string())
+                .arg("-bf")
+                .arg("0")
+                .arg("-forced_idr")
+                .arg("1")
+                // Explicit output frame rate: without `-r`, h264_qsv can
+                // advertise the source/VPP timing in the SPS VUI rather than
+                // the pinned 25/1 (or 30000/1001) fingerprint, causing the
+                // first QSV segment to be rejected and forcing a CPU retry.
+                .arg("-r")
+                .arg(&fps_arg)
+                .arg("-force_key_frames")
+                .arg(&force_key_frames);
+        }
+        NormalizePipeline::QsvCpuDecode => {
+            command
+                .arg("-vf")
+                .arg(&scale_filter)
+                .arg("-c:v")
+                .arg("h264_qsv")
+                .arg("-profile:v")
+                .arg(&output.video_profile)
+                .arg("-level:v")
+                .arg(&output.video_level)
+                .arg("-b:v")
+                .arg(&video_bitrate)
+                .arg("-maxrate")
+                .arg(&maxrate)
+                .arg("-bufsize")
+                .arg(&bufsize)
+                .arg("-g")
+                .arg(gop.to_string())
+                .arg("-bf")
+                .arg("0")
+                .arg("-forced_idr")
+                .arg("1")
+                .arg("-r")
+                .arg(&fps_arg)
+                .arg("-force_key_frames")
+                .arg(&force_key_frames);
+        }
+        NormalizePipeline::Libx264 => {
+            command
+                .arg("-vf")
+                .arg(&scale_filter)
+                .arg("-c:v")
+                .arg("libx264")
+                .arg("-preset")
+                .arg("veryfast")
+                .arg("-tune")
+                .arg("zerolatency")
+                .arg("-profile:v")
+                .arg(&output.video_profile)
+                .arg("-level:v")
+                .arg(&output.video_level)
+                .arg("-pix_fmt")
+                .arg(&output.pix_fmt)
+                .arg("-b:v")
+                .arg(&video_bitrate)
+                .arg("-maxrate")
+                .arg(&maxrate)
+                .arg("-bufsize")
+                .arg(&bufsize)
+                .arg("-g")
+                .arg(gop.to_string())
+                .arg("-keyint_min")
+                .arg(gop.to_string())
+                .arg("-sc_threshold")
+                .arg("0")
+                .arg("-bf")
+                .arg("0")
+                .arg("-r")
+                .arg(&fps_arg)
+                .arg("-force_key_frames")
+                .arg(&force_key_frames);
+        }
+    }
 }
 
 fn spawn_progress_reader(
@@ -1302,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn qsv_hardware_decode_pins_output_fingerprint_and_keeps_three_second_keyframes() {
+    fn qsv_hardware_decode_pins_output_fingerprint_including_explicit_fps() {
         let args = command_args(
             VideoStrategy::Normalize,
             NormalizePipeline::QsvHardwareDecode,
@@ -1324,6 +1393,11 @@ mod tests {
         assert_eq!(value_after(&args, "-bf"), Some("0"));
         assert_eq!(value_after(&args, "-forced_idr"), Some("1"));
         assert_eq!(
+            value_after(&args, "-r"),
+            Some("25"),
+            "hardware decode must pin the output frame rate like the CPU fallback"
+        );
+        assert_eq!(
             value_after(&args, "-force_key_frames"),
             Some("expr:gte(t,n_forced*3.000)")
         );
@@ -1333,14 +1407,38 @@ mod tests {
             "hardware device must be initialized before the input: {args:?}"
         );
         assert!(
-            !args.iter().any(|arg| arg == "-r"),
-            "unexpected -r: {args:?}"
-        );
-        assert!(
             !args
                 .iter()
                 .any(|arg| arg.contains("hwdownload") || arg.contains("scale")),
             "hardware frames must not drop to CPU filters: {args:?}"
+        );
+    }
+
+    #[test]
+    fn qsv_hardware_decode_pins_ntsc_output_fps() {
+        let source = candidate("one", SourceMetadata::default());
+        let config = producer_config();
+        let profile = ProducerProfile {
+            video_strategy: VideoStrategy::Normalize,
+            normalize_pipeline: NormalizePipeline::QsvHardwareDecode,
+            output: output_fingerprint(720, "30000/1001"),
+        };
+        let command = build_ffmpeg_command(
+            &source,
+            &config,
+            &profile,
+            std::path::Path::new("/tmp/list.m3u8"),
+            std::path::Path::new("/tmp/seg-%06d.ts"),
+        );
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(value_after(&args, "-r"), Some("30000/1001"));
+        assert_eq!(
+            value_after(&args, "-vf"),
+            Some("vpp_qsv=w=1280:h=720:framerate=30000/1001:format=nv12")
         );
     }
 

@@ -26,6 +26,7 @@ use crate::hls::copy_cache::{
 };
 use crate::hls::error::{
     ErrorClass, FailedIdlePolicy, HttpProbeResult, RetryPolicy, probe_source_http,
+    read_response_limited,
 };
 use crate::hls::output_profile::{
     CopyFingerprint, CopyGroup, OutputFingerprint, VideoStrategy, resolve_copy_group,
@@ -353,6 +354,20 @@ impl ChannelHandle {
             }
         }
     }
+
+    /// Synchronously aborts the actor task. Used only as an RAII fallback when
+    /// a catalog swap fails after some actors were already spawned and the
+    /// normal async `shutdown` cleanup could not run.
+    pub fn abort(&self) {
+        let join = self
+            .join
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(join) = join {
+            join.abort();
+        }
+    }
 }
 
 enum ActorCommand {
@@ -408,6 +423,25 @@ enum ProducerStart {
     SameSourceFallback,
 }
 
+/// Parameters needed to (re)open the per-channel sequence state store after a
+/// transient failure at actor startup. Saving these lets the actor retry with
+/// backoff instead of remaining permanently blocked while serving.
+#[derive(Debug, Clone)]
+struct SequenceOpenParams {
+    state_dir: PathBuf,
+    legacy_channel_key: String,
+    reservation_block: u64,
+}
+
+const SEQUENCE_REOPEN_INITIAL_BACKOFF_MS: u64 = 1_000;
+const SEQUENCE_REOPEN_MAX_BACKOFF_MS: u64 = 30_000;
+
+fn sequence_reopen_backoff(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(5);
+    let millis = SEQUENCE_REOPEN_INITIAL_BACKOFF_MS.saturating_mul(1u64 << shift);
+    Duration::from_millis(millis.min(SEQUENCE_REOPEN_MAX_BACKOFF_MS))
+}
+
 pub(crate) async fn spawn_channel_actor(
     channel: ChannelDefinition,
     actor_id: String,
@@ -426,6 +460,11 @@ pub(crate) async fn spawn_channel_actor(
     // Sequence state is keyed by immutable actor identity (canonical
     // channel_id), never by the mutable channel key.
     let state_dir = resolve_state_dir(&producer_config.runtime_dir, settings.state_dir.as_deref());
+    let sequence_open = SequenceOpenParams {
+        state_dir: state_dir.clone(),
+        legacy_channel_key: legacy_channel_key.clone(),
+        reservation_block: settings.sequence_reservation_block,
+    };
     let sequence_store = if settings.persist_sequence_state {
         match SequenceStateStore::open_with_legacy(
             &state_dir,
@@ -440,7 +479,7 @@ pub(crate) async fn spawn_channel_actor(
                     actor_id = %actor_id,
                     state_dir = %state_dir.display(),
                     %error,
-                    "cannot open sequence state store; new segment publication will be blocked"
+                    "cannot open sequence state store; publication is blocked and the actor will retry with backoff"
                 );
                 None
             }
@@ -487,6 +526,7 @@ pub(crate) async fn spawn_channel_actor(
         event_rx,
         shared.clone(),
         sequence_store,
+        sequence_open,
         next_media_seq,
         disc_high_water,
         had_previous_session,
@@ -628,8 +668,10 @@ struct ChannelActor {
     pending_discontinuity: bool,
     disc_high_water: u64,
     sequence_store: Option<SequenceStateStore>,
+    sequence_open: SequenceOpenParams,
     persist_blocked: bool,
     persist_retry_at: Option<Instant>,
+    sequence_reopen_attempts: u32,
     sequence_persist_fail_total: u64,
     sequence_regression_total: u64,
 
@@ -685,6 +727,7 @@ impl ChannelActor {
         event_rx: mpsc::Receiver<ProducerEvent>,
         shared: Arc<ChannelShared>,
         sequence_store: Option<SequenceStateStore>,
+        sequence_open: SequenceOpenParams,
         next_media_seq: u64,
         disc_high_water: u64,
         had_previous_session: bool,
@@ -782,8 +825,10 @@ impl ChannelActor {
             pending_discontinuity: false,
             disc_high_water,
             sequence_store,
+            sequence_open,
             persist_blocked,
             persist_retry_at: None,
+            sequence_reopen_attempts: 0,
             sequence_persist_fail_total: 0,
             sequence_regression_total: 0,
             attempt_had_segment: false,
@@ -2546,7 +2591,6 @@ impl ChannelActor {
         self.expire_segment_files(now).await;
 
         if self.persist_blocked && self.persist_retry_at.is_none_or(|retry_at| now >= retry_at) {
-            self.persist_retry_at = Some(now + Duration::from_secs(5));
             self.try_recover_persistence(now).await;
         }
 
@@ -2860,6 +2904,61 @@ impl ChannelActor {
     }
 
     async fn try_recover_persistence(&mut self, now: Instant) {
+        // A store that failed to open at actor startup is retried with
+        // exponential backoff. On success adopt any persisted high-water
+        // marks before resuming publication so sequences never regress.
+        if self.sequence_store.is_none() {
+            if !self.settings.persist_sequence_state {
+                self.persist_blocked = false;
+                self.persist_retry_at = None;
+                return;
+            }
+            match SequenceStateStore::open_with_legacy(
+                &self.sequence_open.state_dir,
+                &self.actor_id,
+                Some(&self.sequence_open.legacy_channel_key),
+                self.sequence_open.reservation_block,
+            ) {
+                Ok(store) => {
+                    let recovered = store.state().has_history() || store.corrupt_recovered();
+                    if recovered {
+                        self.next_media_seq = self
+                            .next_media_seq
+                            .max(store.state().next_media_seq_reserved);
+                        self.disc_high_water = self
+                            .disc_high_water
+                            .max(store.state().discontinuity_sequence_high_water);
+                        self.playlist
+                            .restore_sequences(self.next_media_seq, self.disc_high_water);
+                    }
+                    self.sequence_store = Some(store);
+                    self.sequence_reopen_attempts = 0;
+                    self.persist_blocked = false;
+                    self.persist_retry_at = None;
+                    info!(
+                        channel = %self.channel.key,
+                        actor_id = %self.actor_id,
+                        "sequence state store reopened after startup failure"
+                    );
+                }
+                Err(error) => {
+                    self.sequence_reopen_attempts = self.sequence_reopen_attempts.saturating_add(1);
+                    let delay = sequence_reopen_backoff(self.sequence_reopen_attempts);
+                    self.persist_retry_at = Some(now + delay);
+                    self.sequence_persist_fail_total =
+                        self.sequence_persist_fail_total.saturating_add(1);
+                    warn!(
+                        channel = %self.channel.key,
+                        actor_id = %self.actor_id,
+                        retry_in_ms = delay.as_millis() as u64,
+                        %error,
+                        "sequence state store reopen failed; will retry with backoff"
+                    );
+                    return;
+                }
+            }
+        }
+
         let next = self.next_media_seq;
         let target = self
             .pending_discontinuity
@@ -2871,6 +2970,7 @@ impl ChannelActor {
         if success {
             self.persist_blocked = false;
             self.persist_retry_at = None;
+            self.sequence_reopen_attempts = 0;
             info!(channel = %self.channel.key, "sequence state persistence recovered");
         } else {
             self.sequence_persist_fail_total = self.sequence_persist_fail_total.saturating_add(1);
@@ -3396,29 +3496,27 @@ async fn fetch_copy_verify_segment(
         if remaining.is_zero() {
             return None;
         }
-        let response = tokio::time::timeout(
+        let mut response = tokio::time::timeout(
             remaining,
             client.get(current.clone()).headers(headers.clone()).send(),
         )
         .await
         .ok()?
         .ok()?;
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|len| len > COPY_VERIFY_MAX_PLAYLIST_BYTES as u64)
-        {
+        if !response.status().is_success() {
             return None;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        let bytes = tokio::time::timeout(remaining, response.bytes())
-            .await
-            .ok()?
-            .ok()?;
-        if bytes.is_empty() || bytes.len() > COPY_VERIFY_MAX_PLAYLIST_BYTES {
+        // Stream with a hard cap: Content-Length is only an early reject, so
+        // chunked / length-less responses cannot grow memory before the limit
+        // is checked.
+        let bytes = read_response_limited(
+            &mut response,
+            COPY_VERIFY_MAX_PLAYLIST_BYTES,
+            Some(deadline),
+        )
+        .await
+        .ok()?;
+        if bytes.is_empty() {
             return None;
         }
         match m3u8_rs::parse_playlist(&bytes).ok()?.1 {
@@ -3439,32 +3537,27 @@ async fn fetch_copy_verify_segment(
                 if remaining.is_zero() {
                     return None;
                 }
-                let response = tokio::time::timeout(
+                let mut response = tokio::time::timeout(
                     remaining,
                     client.get(segment_url).headers(headers.clone()).send(),
                 )
                 .await
                 .ok()?
                 .ok()?;
-                if !response.status().is_success()
-                    || response
-                        .content_length()
-                        .is_some_and(|len| len > COPY_VERIFY_MAX_SEGMENT_BYTES as u64)
-                {
+                if !response.status().is_success() {
                     return None;
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                let bytes = read_response_limited(
+                    &mut response,
+                    COPY_VERIFY_MAX_SEGMENT_BYTES,
+                    Some(deadline),
+                )
+                .await
+                .ok()?;
+                if bytes.is_empty() {
                     return None;
                 }
-                let bytes = tokio::time::timeout(remaining, response.bytes())
-                    .await
-                    .ok()?
-                    .ok()?;
-                if bytes.is_empty() || bytes.len() > COPY_VERIFY_MAX_SEGMENT_BYTES {
-                    return None;
-                }
-                return Some(bytes.to_vec());
+                return Some(bytes);
             }
         }
     }
@@ -3510,7 +3603,10 @@ async fn move_file(source: &std::path::Path, destination: &std::path::Path) -> s
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{adaptive_grace_formula, channel_dir, empty_snapshot, merge_copy_fingerprints};
+    use super::{
+        adaptive_grace_formula, channel_dir, empty_snapshot, fetch_copy_verify_segment,
+        merge_copy_fingerprints,
+    };
     use crate::config::Settings;
     use crate::domain::channel::{ChannelDefinition, ChannelKey, ChannelState};
     use crate::domain::source::{CandidateSource, SourceMetadata, SourceOrigin};
@@ -3651,5 +3747,264 @@ mod tests {
         let settings = Settings::default();
         assert!(settings.persist_sequence_state);
         assert!(settings.sequence_reservation_block >= 128);
+    }
+
+    async fn spawn_copy_verify_server(
+        playlist: String,
+        segment_total: usize,
+        chunk_delay: std::time::Duration,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let written = Arc::new(AtomicU64::new(0));
+        let written_task = written.clone();
+        let handle = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = [0u8; 4096];
+                let n = socket.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..n]);
+                if request.starts_with("GET /segment.ts") {
+                    let header =
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n";
+                    if socket.write_all(header.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    written_task.fetch_add(header.len() as u64, Ordering::SeqCst);
+                    let chunk = vec![b's'; 64 * 1024];
+                    let mut sent = 0usize;
+                    while sent < segment_total {
+                        let take = (segment_total - sent).min(chunk.len());
+                        if socket.write_all(&chunk[..take]).await.is_err() {
+                            break;
+                        }
+                        written_task.fetch_add(take as u64, Ordering::SeqCst);
+                        sent += take;
+                        if !chunk_delay.is_zero() {
+                            tokio::time::sleep(chunk_delay).await;
+                        }
+                    }
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nConnection: close\r\n\r\n{playlist}"
+                    );
+                    if socket.write_all(header.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    written_task.fetch_add(header.len() as u64, Ordering::SeqCst);
+                }
+            }
+        });
+        (format!("http://{addr}"), written, handle)
+    }
+
+    fn copy_verify_candidate(base: &str) -> CandidateSource {
+        CandidateSource {
+            id: "candidate".to_string(),
+            url: format!("{base}/index.m3u8"),
+            headers: BTreeMap::new(),
+            origin: SourceOrigin::Hls,
+            metadata: SourceMetadata::default(),
+        }
+    }
+
+    const COPY_VERIFY_PLAYLIST: &str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nsegment.ts\n#EXT-X-ENDLIST\n";
+
+    #[tokio::test]
+    async fn copy_verify_streams_chunked_segment_and_stops_at_hard_cap() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        // 32 MiB over a length-less/chunked response: the 8 MiB hard cap must
+        // stop reading well before the full body is consumed.
+        let (base, written, server) = spawn_copy_verify_server(
+            COPY_VERIFY_PLAYLIST.to_string(),
+            32 * 1024 * 1024,
+            Duration::from_millis(1),
+        )
+        .await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .expect("client");
+        let candidate = copy_verify_candidate(&base);
+        let started = Instant::now();
+        let result =
+            fetch_copy_verify_segment(&client, &candidate, Instant::now() + Duration::from_secs(6))
+                .await;
+        let elapsed = started.elapsed();
+        server.abort();
+        assert!(
+            result.is_none(),
+            "oversized chunked segment must be rejected"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "copy verification waited for the full oversized body: {elapsed:?}"
+        );
+        let written = written.load(Ordering::SeqCst);
+        assert!(
+            written < 32 * 1024 * 1024,
+            "copy verification read the full oversized body: {written} bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_verify_accepts_small_length_less_segment() {
+        use std::time::{Duration, Instant};
+
+        let (base, _written, server) =
+            spawn_copy_verify_server(COPY_VERIFY_PLAYLIST.to_string(), 1024, Duration::ZERO).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .expect("client");
+        let candidate = copy_verify_candidate(&base);
+        let result =
+            fetch_copy_verify_segment(&client, &candidate, Instant::now() + Duration::from_secs(3))
+                .await;
+        server.abort();
+        assert_eq!(result.map(|bytes| bytes.len()), Some(1024));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sequence_store_reopens_after_temporary_lock_with_backoff() {
+        use std::fs::OpenOptions;
+        use std::os::unix::io::AsRawFd;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use tokio::sync::Semaphore;
+
+        use super::spawn_channel_actor;
+        use crate::config::TranscodeMode;
+        use crate::hls::producer::ProducerConfig;
+        use crate::hls::segment_store::SegmentStore;
+        use crate::hls::sequence_state::{SequenceStateStore, resolve_state_dir};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let runtime = directory.path().join("runtime");
+        let state_dir = resolve_state_dir(&runtime, None);
+        let actor_id = "actor-open-retry";
+        let state_path = state_dir.join("channels").join(format!("{actor_id}.json"));
+
+        // Seed an existing high-water state: the actor must adopt it when the
+        // store finally reopens instead of restarting at sequence 0.
+        let mut seeded =
+            SequenceStateStore::open_with_legacy(&state_dir, actor_id, None, 128).expect("seed");
+        seeded
+            .ensure_reserved(127, Some(3))
+            .expect("seed reservation");
+        drop(seeded);
+        let before: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state"))
+                .expect("json");
+        let epoch_before = before["epoch"].as_u64().expect("epoch");
+        assert!(epoch_before >= 1);
+
+        // Hold the sequence lock to simulate a transient startup failure.
+        let lock_path = state_dir.join("channels").join(format!("{actor_id}.lock"));
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("lock file");
+        // SAFETY: lock_file owns a valid descriptor for the duration of the call.
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0, "test must hold the sequence lock");
+
+        let settings = Settings {
+            runtime_dir: Some(runtime.clone()),
+            persist_sequence_state: true,
+            sequence_reservation_block: 128,
+            poll_interval_ms: 20,
+            transcode_mode: TranscodeMode::Normalize,
+            startup_timeout_seconds: 1.0,
+            playlist_wait_seconds: 0.2,
+            ..Settings::default()
+        };
+        let channel = ChannelDefinition {
+            key: ChannelKey::from_trusted("retry-channel"),
+            name: "Retry".to_string(),
+            category: "Test".to_string(),
+            candidates: Vec::new(),
+        };
+        let producer_config = ProducerConfig::from_settings(&settings, runtime.clone());
+        let handle = spawn_channel_actor(
+            channel,
+            actor_id.to_string(),
+            Arc::new(settings.clone()),
+            producer_config,
+            Arc::new(Semaphore::new(1)),
+            SegmentStore::new(),
+        )
+        .await
+        .expect("spawn actor with failing sequence open");
+
+        // While the lock is held the actor must not touch the persisted state.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let locked_state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state"))
+                .expect("json");
+        assert_eq!(
+            locked_state["epoch"].as_u64(),
+            Some(epoch_before),
+            "actor must not reopen while the lock is held"
+        );
+
+        // Release the lock; the first backoff is ~1s, so recovery happens
+        // within a few seconds without restarting the actor.
+        drop(lock_file);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reopened = false;
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&state_path)
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                && value["epoch"]
+                    .as_u64()
+                    .is_some_and(|epoch| epoch > epoch_before)
+            {
+                reopened = true;
+                let last_published = value["last_published_sequence"].as_u64();
+                let reserved = value["next_media_seq_reserved"].as_u64().unwrap_or(0);
+                assert!(
+                    reserved >= 128,
+                    "reopened store must preserve the high-water mark: {value}"
+                );
+                assert!(
+                    last_published.is_some_and(|sequence| sequence >= 127),
+                    "reopened actor must not regress published sequences: {value}"
+                );
+                assert!(
+                    value["discontinuity_sequence_high_water"]
+                        .as_u64()
+                        .is_some_and(|disc| disc >= 3),
+                    "reopened actor must preserve discontinuity high-water: {value}"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            reopened,
+            "actor did not reopen the sequence store after the lock was released"
+        );
+        handle.shutdown().await;
     }
 }

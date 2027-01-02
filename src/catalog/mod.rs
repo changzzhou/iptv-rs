@@ -118,35 +118,39 @@ impl Catalog {
                 index
             };
             for candidate in channel.candidates {
-                match by_legacy_id.get(&candidate.id) {
-                    Some(previous) if previous != &channel.key => {
-                        let owners = ambiguous_legacy_ids
-                            .entry(candidate.id.clone())
-                            .or_default();
-                        if !owners.contains(previous) {
-                            owners.push(previous.clone());
-                        }
-                        if !owners.contains(&channel.key) {
-                            owners.push(channel.key.clone());
-                        }
-                        warn!(
-                            legacy_id = %candidate.id,
-                            existing_channel = %previous,
-                            new_channel = %channel.key,
-                            "legacy id already maps to another channel; keeping the first mapping and marking ambiguous"
-                        );
-                        continue;
-                    }
-                    _ => {}
-                }
-                let duplicate = merged[target]
+                // Candidate de-duplication is channel-scoped only. Two
+                // channels that share a URL+headers (and therefore the same
+                // legacy candidate id) must both keep their own candidate
+                // pool; the shared legacy URL can still only map to one
+                // channel, which is recorded as an ambiguity below.
+                if merged[target]
                     .candidates
                     .iter()
-                    .any(|existing| existing.id == candidate.id);
-                if duplicate {
+                    .any(|existing| existing.id == candidate.id)
+                {
                     continue;
                 }
-                by_legacy_id.insert(candidate.id.clone(), channel.key.clone());
+                if let Some(previous) = by_legacy_id.get(&candidate.id)
+                    && previous != &channel.key
+                {
+                    let owners = ambiguous_legacy_ids
+                        .entry(candidate.id.clone())
+                        .or_default();
+                    if !owners.contains(previous) {
+                        owners.push(previous.clone());
+                    }
+                    if !owners.contains(&channel.key) {
+                        owners.push(channel.key.clone());
+                    }
+                    warn!(
+                        legacy_id = %candidate.id,
+                        existing_channel = %previous,
+                        new_channel = %channel.key,
+                        "legacy id is shared across channels; keeping each channel's candidate and the first legacy mapping"
+                    );
+                } else if !by_legacy_id.contains_key(&candidate.id) {
+                    by_legacy_id.insert(candidate.id.clone(), channel.key.clone());
+                }
                 merged[target].candidates.push(candidate);
             }
         }
@@ -716,38 +720,59 @@ fn attach_identity_registry(catalog: &mut Catalog, output_dir: &Path) {
     };
     let catalog_keys: Vec<ChannelKey> = catalog.channels.iter().map(|c| c.key.clone()).collect();
     for record in registry.channels() {
-        let mut matched_keys: Vec<ChannelKey> = Vec::new();
-        for key in &catalog_keys {
-            let key_match = record
-                .legacy_channel_keys
+        // Strong match first: the registry record remembers the exact legacy
+        // channel keys observed for this identity. This keeps two channels
+        // that share candidate ids (for example 凤凰中文 / 凤凰卫视) bound to
+        // their own independent canonical channel ids.
+        let mut matched_keys: Vec<ChannelKey> = catalog_keys
+            .iter()
+            .filter(|key| {
+                record
+                    .legacy_channel_keys
+                    .iter()
+                    .any(|legacy| legacy == key.as_str())
+            })
+            .cloned()
+            .collect();
+        // Fallback for renamed/recategorized channels: candidate overlap is
+        // only accepted when it points at exactly one catalog channel. A
+        // shared candidate id must never bind one identity to several
+        // channels.
+        if matched_keys.is_empty() {
+            let candidate_keys: Vec<ChannelKey> = catalog_keys
                 .iter()
-                .any(|legacy| legacy == key.as_str());
-            let candidate_match = catalog.channel(key).is_some_and(|channel| {
-                channel
-                    .candidates
-                    .iter()
-                    .any(|candidate| record.legacy_candidate_ids.contains(&candidate.id))
-            }) || catalog.full_pool.as_ref().is_some_and(|pool| {
-                pool.channels
-                    .iter()
-                    .filter(|pool_channel| {
-                        if pool_channel.channel_key.trim().is_empty() {
-                            ChannelKey::from_names(&pool_channel.category, &pool_channel.name)
-                                == *key
-                        } else {
-                            ChannelKey::from_trusted(&pool_channel.channel_key) == *key
-                        }
+                .filter(|key| {
+                    catalog.channel(key).is_some_and(|channel| {
+                        channel
+                            .candidates
+                            .iter()
+                            .any(|candidate| record.legacy_candidate_ids.contains(&candidate.id))
+                    }) || catalog.full_pool.as_ref().is_some_and(|pool| {
+                        pool.channels
+                            .iter()
+                            .filter(|pool_channel| {
+                                if pool_channel.channel_key.trim().is_empty() {
+                                    ChannelKey::from_names(
+                                        &pool_channel.category,
+                                        &pool_channel.name,
+                                    ) == **key
+                                } else {
+                                    ChannelKey::from_trusted(&pool_channel.channel_key) == **key
+                                }
+                            })
+                            .any(|pool_channel| {
+                                pool_channel.candidates.iter().any(|candidate| {
+                                    record
+                                        .legacy_candidate_ids
+                                        .contains(&candidate.candidate_id)
+                                })
+                            })
                     })
-                    .any(|pool_channel| {
-                        pool_channel.candidates.iter().any(|candidate| {
-                            record
-                                .legacy_candidate_ids
-                                .contains(&candidate.candidate_id)
-                        })
-                    })
-            });
-            if key_match || candidate_match {
-                matched_keys.push(key.clone());
+                })
+                .cloned()
+                .collect();
+            if candidate_keys.len() == 1 {
+                matched_keys = candidate_keys;
             }
         }
         if matched_keys.is_empty() {

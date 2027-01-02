@@ -1163,3 +1163,86 @@ async fn rollback_and_repair_mirrors_cli_commands_are_wired() {
     assert!(mirror.contains(url_v1));
     assert!(!mirror.contains("CLI-MIRROR-CORRUPT"));
 }
+
+/// P0-1 regression: two channels sharing URL+headers (凤凰中文 / 凤凰卫视)
+/// must both stay in the runtime catalog and hls.m3u, and both canonical
+/// channel ids must resolve to distinct actors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_url_channels_both_resolve_and_appear_in_hls_m3u() {
+    let directory = tempdir();
+    let output = directory.path().join("output");
+    let runtime = directory.path().join("runtime");
+    fs::create_dir_all(&output).expect("output dir");
+    fs::create_dir_all(&runtime).expect("runtime dir");
+    let config = local_config(&output, &runtime);
+
+    let shared_url = "http://example.invalid/phoenix-shared.m3u8";
+    let headers = BTreeMap::from([("User-Agent".to_string(), "PhoenixUA/1.0".to_string())]);
+    let mut shared = UpdateCandidate::new(shared_url, headers, SourceOrigin::Local, None, 0);
+    shared.tested = true;
+    shared.valid = true;
+    shared.selected = true;
+    shared.output_order = Some(0);
+    shared.status = TestStatus::Valid;
+    let shared_id = shared.id.clone();
+
+    let mut zw = plan("卫视", "凤凰中文", &[shared_url.to_string()]);
+    zw.primary = "凤凰中文".to_string();
+    zw.normalized = "凤凰中文".to_string();
+    zw.candidates = vec![shared.clone()];
+    let mut ws = plan("卫视", "凤凰卫视", &[shared_url.to_string()]);
+    ws.primary = "凤凰中文".to_string();
+    ws.normalized = "凤凰中文".to_string();
+    ws.candidates = vec![shared];
+    let mut channels = vec![zw, ws];
+    write_run(&config, "run-shared-url-routes", &mut channels).await;
+    let zw_id = channels[0].channel_id.clone().expect("凤凰中文 id");
+    let ws_id = channels[1].channel_id.clone().expect("凤凰卫视 id");
+    assert_ne!(zw_id, ws_id);
+
+    let catalog = Catalog::load(&output, None).expect("catalog");
+    let settings = base_settings(&output, TranscodeMode::Normalize);
+    let app = RunningApp::start(settings, catalog).await;
+    let client = http_client();
+
+    // Both canonical ids resolve to distinct actors through the same registry
+    // the HTTP routes use.
+    let zw_handle = app
+        .state
+        .registry
+        .resolve(&zw_id)
+        .expect("凤凰中文 canonical route resolves");
+    let ws_handle = app
+        .state
+        .registry
+        .resolve(&ws_id)
+        .expect("凤凰卫视 canonical route resolves");
+    assert_ne!(zw_handle.actor_id(), ws_handle.actor_id());
+
+    // Served hls.m3u comes from the committed generation and must list both
+    // channels with their canonical URLs, never the ambiguous legacy URL.
+    let (status, hls_m3u) = get_text(&client, &format!("{}/hls/m3u", app.base_url)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(hls_m3u.contains(&format!("/hls/{zw_id}.m3u8")), "{hls_m3u}");
+    assert!(hls_m3u.contains(&format!("/hls/{ws_id}.m3u8")), "{hls_m3u}");
+    assert!(hls_m3u.contains("凤凰中文"));
+    assert!(hls_m3u.contains("凤凰卫视"));
+    assert!(!hls_m3u.contains(&format!("/hls/{shared_id}.m3u8")));
+
+    // /api/runtime reports both channels with their own candidates and
+    // canonical channel ids.
+    let runtime = runtime_json(&client, &app.base_url).await;
+    let catalog_channels = runtime["catalog"]["channels"]
+        .as_array()
+        .expect("catalog channels array");
+    for (name, id) in [("凤凰中文", &zw_id), ("凤凰卫视", &ws_id)] {
+        let entry = catalog_channels
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap_or_else(|| panic!("runtime catalog missing {name}: {runtime}"));
+        assert_eq!(entry["candidates"], 1, "{name} candidates: {entry}");
+        assert_eq!(entry["canonical_channel_id"], id.as_str(), "{entry}");
+    }
+
+    app.stop().await;
+}

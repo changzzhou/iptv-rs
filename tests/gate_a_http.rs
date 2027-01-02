@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use gate_a_support::*;
-use iptv_rs::config::TranscodeMode;
+use iptv_rs::config::{Settings, TranscodeMode};
 use iptv_rs::domain::source::SourceMetadata;
 use serde_json::Value;
 
@@ -869,6 +869,66 @@ async fn failed_idle_recovers_in_background_and_stops_after_idle_timeout() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    app.stop().await;
+    fake.stop().await;
+}
+
+/// Regression: tv_fast's old 1.5s playlist_wait made every cold first /hls
+/// request return 503 (2s segments need at least two segments plus startup).
+/// The default wait must cover a healthy cold start without weakening the
+/// output-fingerprint validation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tv_fast_default_playlist_wait_serves_first_cold_hls_request() {
+    let directory = tempdir();
+    let source_dir = directory.path().join("source");
+    std::fs::create_dir_all(&source_dir).expect("source dir");
+    let segments = generate_source_segments(&source_dir, "h264");
+    let (fake, _primary, _backup) = spawn_fake_hls(segments, 4).await;
+
+    let (channel, ids) = make_channel(
+        "TVFAST",
+        "Cold-Start",
+        vec![format!("{}/source/primary/index.m3u8", fake.base_url)],
+    );
+    let output_dir = directory.path().join("output");
+    std::fs::create_dir_all(&output_dir).expect("output dir");
+    let mut settings = base_settings(&output_dir, TranscodeMode::Normalize);
+    settings.apply_tv_fast_profile();
+    settings.runtime_dir = Some(output_dir.join("runtime"));
+    settings.idle_seconds = 30.0;
+    settings.first_segment_timeout_seconds = 6.0;
+    settings.stall_timeout_seconds = 3.0;
+    assert_eq!(
+        settings.playlist_wait_seconds,
+        Settings::default().playlist_wait_seconds,
+        "test must exercise the shipped tv_fast default"
+    );
+
+    let app = RunningApp::start(
+        settings,
+        iptv_rs::catalog::Catalog::from_channels(vec![channel]),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let started = Instant::now();
+    let response = client
+        .get(format!("{}/hls/{}.m3u8", app.base_url, ids[0]))
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .expect("first cold /hls request must complete");
+    assert_eq!(
+        response.status().as_u16(),
+        StatusCode::OK.as_u16(),
+        "first cold /hls must not 503 under the tv_fast default playlist wait"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "first playlist exceeded the default wait budget: {:?}",
+        started.elapsed()
+    );
+    let _ = response.bytes().await.expect("playlist body");
     app.stop().await;
     fake.stop().await;
 }

@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use iptv_rs::catalog::Catalog;
 use iptv_rs::domain::channel::ChannelKey;
 use iptv_rs::domain::source::SourceOrigin;
-use iptv_rs::generation::{load_pointer, rollback_to_generation};
+use iptv_rs::generation::{
+    GenerationArtifacts, GenerationDraft, GenerationFile, commit_generation, load_pointer,
+    rollback_to_generation, try_load_current,
+};
 use iptv_rs::secrets::{SECRET_STORE_SCHEMA, SecretStore, display_url};
 use iptv_rs::update::config::UpdateConfig;
 use iptv_rs::update::model::{ChannelPlan, TestStatus, UnmatchedEntry, UpdateCandidate};
@@ -367,5 +370,193 @@ async fn rollback_keeps_old_generation_secrets_and_remirrors() {
     assert_eq!(
         catalog.channel_id_for_key(&channels_a[0].key),
         catalog.channel_id_for_key(&channels_b[0].key)
+    );
+}
+
+#[tokio::test]
+async fn subscribe_logs_redact_extvlcopt_credentials_end_to_end() {
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let mut channels = vec![channel("CCTV-1", candidate(RAW_URL, BTreeMap::new()))];
+    let body = format!(
+        "#EXTM3U\n#EXTINF:-1,CCTV-1\n\
+#EXTVLCOPT:http-authorization=Bearer EXTVLCOPT_AUTH_SECRET\n\
+#EXTVLCOPT:http-cookie=Cookie=session=EXTVLCOPT_COOKIE_SECRET\n\
+#EXTVLCOPT:http-user-agent=EXTVLCOPT_UA_SECRET\n\
+{RAW_URL}\n"
+    );
+    let subscriptions = vec![RawSubscription {
+        url: "http://sub.example.invalid/list.m3u".to_string(),
+        body,
+    }];
+    write_outputs(
+        &config,
+        "run-extvlcopt",
+        "2027-01-02 00:00:00",
+        &mut channels,
+        &[],
+        &subscriptions,
+    )
+    .await
+    .expect("write outputs");
+
+    let log_dir = config.output_dir.join("log");
+    assert_no_secret_bytes(
+        &log_dir,
+        &[
+            "EXTVLCOPT_AUTH_SECRET",
+            "EXTVLCOPT_COOKIE_SECRET",
+            "EXTVLCOPT_UA_SECRET",
+            "TOKEN123",
+        ],
+    );
+    assert_no_secret_bytes(
+        &config.output_dir.join("generations"),
+        &[
+            "EXTVLCOPT_AUTH_SECRET",
+            "EXTVLCOPT_COOKIE_SECRET",
+            "EXTVLCOPT_UA_SECRET",
+            "TOKEN123",
+        ],
+    );
+    let subscribe_dir = log_dir.join("subscribe");
+    let mut files = Vec::new();
+    collect_files(&subscribe_dir, &mut files);
+    assert!(!files.is_empty(), "subscribe log copy must exist");
+    let content = fs::read_to_string(&files[0]).expect("subscribe log");
+    assert!(content.contains("#EXTVLCOPT:http-authorization=<redacted>"));
+    assert!(content.contains("#EXTVLCOPT:http-cookie=<redacted>"));
+    assert!(content.contains("#EXTVLCOPT:http-user-agent=<redacted>"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_updates_keep_all_secret_refs_and_generations_rollbackable() {
+    const WORKERS: usize = 6;
+    const CANDIDATES_PER_WORKER: usize = 40;
+
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let output_dir = config.output_dir.clone();
+    let runtime_dir = config.effective_runtime_dir();
+
+    let mut tasks = Vec::new();
+    for worker in 0..WORKERS {
+        let mut worker_config = config.clone();
+        worker_config.output_dir = output_dir.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut channels = Vec::new();
+            for index in 0..CANDIDATES_PER_WORKER {
+                let url = format!(
+                    "http://example.invalid/worker-{worker}/candidate-{index}.m3u8?token=secret-{worker}-{index}"
+                );
+                channels.push(channel(
+                    &format!("CONCURRENT-{worker}-{index}"),
+                    candidate(&url, BTreeMap::new()),
+                ));
+            }
+            let run_id = format!("run-concurrent-{worker}");
+            write_outputs(
+                &worker_config,
+                &run_id,
+                "2027-01-02 00:00:00",
+                &mut channels,
+                &[],
+                &[],
+            )
+            .await
+            .unwrap_or_else(|error| panic!("worker {worker} update failed: {error:#}"));
+            run_id
+        }));
+    }
+
+    for task in tasks {
+        task.await.expect("worker join");
+    }
+
+    // Every concurrent update merged into the shared secret store: none of the
+    // earlier writers' entries were overwritten by a stale snapshot.
+    let store = SecretStore::load(&SecretStore::path(&runtime_dir)).expect("secret store");
+    assert_eq!(
+        store.len(),
+        WORKERS * CANDIDATES_PER_WORKER,
+        "concurrent updates lost secret store entries"
+    );
+
+    // The two most recently committed generations can both be rolled back to:
+    // their full candidate pools still resolve against the merged store.
+    let pointer = load_pointer(&output_dir)
+        .expect("pointer")
+        .expect("current pointer");
+    let previous = pointer
+        .previous_run_id
+        .clone()
+        .expect("second retained generation");
+    let targets = vec![pointer.run_id.clone(), previous];
+    for run_id in &targets {
+        let outcome = rollback_to_generation(&output_dir, run_id)
+            .unwrap_or_else(|error| panic!("rollback to {run_id} failed: {error:#}"));
+        assert_eq!(&outcome.run_id, run_id);
+    }
+}
+
+#[tokio::test]
+async fn missing_secret_ref_refuses_generation_commit_and_keeps_pointer() {
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let mut channels = vec![channel("CCTV-1", candidate(RAW_URL, BTreeMap::new()))];
+    run_write(&config, "run-good", &mut channels).await;
+
+    let output = &config.output_dir;
+    let loaded = try_load_current(output)
+        .expect("load current")
+        .expect("current generation");
+    assert_eq!(loaded.manifest.run_id, "run-good");
+    let mut pool = Catalog::load(output, None)
+        .expect("catalog")
+        .full_pool()
+        .expect("pool")
+        .clone();
+    pool.run_id = "run-missing-secret".to_string();
+    pool.channels[0].candidates[0].secret_ref = "cand:missing-secret".to_string();
+    pool.channels[0].candidates[0].candidate_id = "missing-secret".to_string();
+
+    let mut draft = GenerationDraft::new(
+        "run-missing-secret",
+        "2027-01-02 00:00:00",
+        loaded.manifest.identity.clone(),
+        loaded.manifest.secret_store.clone(),
+    );
+    draft.files.push(GenerationFile::new(
+        "data/candidate-pool.v1.json",
+        serde_json::to_vec_pretty(&pool).expect("pool json"),
+    ));
+    draft.artifacts = GenerationArtifacts {
+        candidate_pool: Some("data/candidate-pool.v1.json".to_string()),
+        ..GenerationArtifacts::default()
+    };
+
+    let store = SecretStore::load(&SecretStore::path(&config.effective_runtime_dir()))
+        .expect("secret store");
+    let error = commit_generation(output, draft, &store)
+        .expect_err("missing secret_ref must refuse to commit");
+    assert!(
+        format!("{error:#}").contains("missing")
+            && format!("{error:#}").contains("cand:missing-secret"),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(
+        load_pointer(output)
+            .expect("pointer")
+            .expect("current pointer")
+            .run_id,
+        "run-good",
+        "previous committed pointer must remain unchanged"
+    );
+    assert!(
+        !output
+            .join("generations")
+            .join("run-missing-secret")
+            .exists(),
+        "failed generation must not be left visible"
     );
 }

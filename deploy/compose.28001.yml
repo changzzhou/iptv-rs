@@ -1,5 +1,6 @@
-# Gate A 并行验证实例（28001）。不会触碰 28000 生产（生产仍使用 iptv-rs:m8）。
-# 验证镜像使用独立 tag iptv-rs:gate-a，避免覆盖生产 tag；两个 service 都接入外部 iptv-v6 网络。
+# Gate A 并行验证实例（28001）。使用独立镜像 tag `iptv-rs:gate-a`，不会覆盖
+# 28000 生产使用的 `iptv-rs:gate-a-prod` 或保留用于回滚的 `iptv-rs:m8`。
+# 两个 service 都接入外部 iptv-v6 网络。
 # NAS 侧目录布局：/vol2/1000/docker/iptv-rs/{output,runtime,secrets}。
 # 用法：先按 deploy/README.md 预跑一次 update 写入 secrets 与 output，再 up -d。
 # Gate A：serve 只读挂载受限 secret store；update 通过独立 one-shot 服务写入。
@@ -32,6 +33,8 @@ services:
       IPTV_RS_OPEN_UPDATE: "false"
       IPTV_RS_UPDATE_STARTUP: "false"
       IPTV_RS_AMBIGUOUS_LEGACY_POLICY: first
+      # 与 28000 生产一致的台标策略：update 写外网台标，serve 原样透传。
+      IPTV_RS_LOGO_LEGACY_EXTERNAL: "true"
     command:
       - serve
       - --output-dir
@@ -69,6 +72,8 @@ services:
       TZ: Asia/Shanghai
       PUBLIC_URL: http://home.lan:28001
       IPTV_RS_RUNTIME_DIR: /run/secrets/iptv-rs
+      # update 渲染 generation 时决定 tvg-logo；必须与 28000 生产一致。
+      IPTV_RS_LOGO_LEGACY_EXTERNAL: "true"
     command:
       - update
       - --config-dir

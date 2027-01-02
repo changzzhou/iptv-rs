@@ -83,21 +83,25 @@ cargo run --release -- serve --output-dir /path/to/output \
 
 ## 部署（28001 并行验证 / 28000 生产）
 
-- **28000 生产暂不动**：`deploy/compose.28000.yml` 中的生产 service 仍使用现有 **`iptv-rs:m8`** 镜像；本次 Gate A 集成**不重建、不覆盖 `iptv-rs:m8`、不切换 28000 生产**。是否/何时上生产由 owner 在 28001 验证通过后另行决定。
-- **28001 验证使用独立镜像 tag**：在 NAS 源码目录执行 `sudo docker build -t iptv-rs:gate-a /vol2/1000/docker/iptv-rs-src`；`deploy/compose.28001.yml` 的 serve（`iptv-rs-m5`）与 update one-shot（`iptv-rs-m5-update`）都使用 `iptv-rs:gate-a`，不会覆盖生产使用的 `m8` tag。
+- **28000 生产使用 Gate A 独立镜像 tag `iptv-rs:gate-a-prod`**：`deploy/compose.28000.yml`（`iptv-rs` / `iptv-rs-update`）已按 Gate A 对齐——serve 只读挂载受限 secret store，`IPTV_RS_OPEN_UPDATE=false`、`IPTV_RS_UPDATE_STARTUP=false`，更新由 `iptv-rs-update` one-shot 或宿主机 cron 执行。**绝不重建或覆盖 `iptv-rs:m8`**（m8 保留用于回滚）。当前 28000 仍为 m8 回滚态（14:57 备份 output；Gate A 新 generation 保存在 `rollback-20270102-main-broken`），切换/回滚由 owner 批准后按 `deploy/README.md` §6 手工执行。
+- **28001 验证使用独立镜像 tag `iptv-rs:gate-a`**：`deploy/compose.28001.yml` 的 serve（`iptv-rs-m5`）与 update one-shot（`iptv-rs-m5-update`）都使用 `iptv-rs:gate-a`，不会覆盖 28000 生产 tag 或保留的回滚 tag `iptv-rs:m8`。
+- **update 环境变量**：`deploy/compose.28000.yml` / `deploy/compose.28001.yml` 的 update one-shot service 与文档中的定时 update 命令都带 `IPTV_RS_LOGO_LEGACY_EXTERNAL=true`（`tvg-logo` 在 update 渲染 generation 时决定，漏掉会回到本地 http logo）。
 - **网络**：`deploy/compose.28001.yml` 的两个 service 都加入外部 **`iptv-v6`** 网络（顶层 `networks.iptv-v6.external: true`），避免落到 `enableIPv6=false` 的默认网络；部署前确认 `docker network inspect iptv-v6` 存在。
 - **NAS 28001 目录布局**：
   - `/vol2/1000/docker/iptv-rs/output` → `/output`：`current.json`、`generations/<run_id>/` 与顶层兼容镜像（旧消费者使用）。
   - `/vol2/1000/docker/iptv-rs/runtime` → `/runtime`：HLS 临时分片与序列状态（**不放密钥**）。
   - `/vol2/1000/docker/iptv-rs/secrets` → `/run/secrets/iptv-rs`：受限 `candidate-secrets.v1.json`（0600）；serve 只读 `:ro`，update one-shot 可写。
-- **update one-shot 预跑**（先写 generation + `candidate-secrets.v1.json`，再启动 serve）：
+- **update one-shot 预跑**（先写 generation + `candidate-secrets.v1.json`，再启动 serve；update service 已带 `IPTV_RS_LOGO_LEGACY_EXTERNAL=true`）：
   ```bash
-  # 预跑一次 update（写入 output/generations 与 secrets/candidate-secrets.v1.json）
+  # 28001 验证：预跑一次 update（写入 output/generations 与 secrets/candidate-secrets.v1.json）
   sudo docker compose -f deploy/compose.28001.yml run --rm iptv-rs-m5-update
   # 启动 28001 验证实例（serve 只读挂载 secrets）
   sudo docker compose -f deploy/compose.28001.yml up -d
+  # 28000 生产（owner 批准切换后；镜像 iptv-rs:gate-a-prod，保留 m8 回滚现场）
+  sudo docker compose -f deploy/compose.28000.yml run --rm iptv-rs-update
+  sudo docker compose -f deploy/compose.28000.yml up -d
   ```
-- 完整构建、验证、定时 update（cron/systemd）、`rollback` / `repair-mirrors` 与 28000 切换/回滚步骤见 `deploy/README.md`。
+- 完整构建（`iptv-rs:gate-a` / `iptv-rs:gate-a-prod`，不覆盖 `iptv-rs:m8`）、验证、定时 update（cron/systemd，环境含 `IPTV_RS_LOGO_LEGACY_EXTERNAL=true`）、`rollback` / `repair-mirrors` 与 28000 切换/回滚步骤见 `deploy/README.md`。QSV/首播临时止血配置键（`IPTV_RS_QSV_HW_DECODE=false`、`IPTV_RS_HLS_PROFILE=compat`、`IPTV_RS_PLAYLIST_WAIT_SECONDS=30`）见 `deploy/README.md` §7。
 
 ## M3 更新流水线
 
@@ -274,10 +278,10 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 
 - 启动期 `startup_holdback_seconds=0`：至少 `startup_min_segments=2` 且至少 `startup_min_publishable_segments=2` 个已校验分片可见后才发布首个 playlist；进入 Playing 后 `holdback_seconds=4`（2 个目标分片）生效。
 - 发布边缘同时受最新媒体时间与墙钟 age 约束；playlist 每次变化都先写 `<runtime>/hls/<channel_key>/playlist.m3u8.tmp` 再 rename+fsync，然后原子替换内存快照。
-- 序列状态保存在独立持久化目录 `<runtime>/state/channels/<actor_id>.json`（或 `state_dir`），并写可靠备份 `<actor_id>.json.bak`，不在 `Registry::shutdown_all` 清理的 `<runtime>/hls` 下：每频道单写者 + `flock` 文件锁 + epoch；每次发布前先原子写入并 fsync backup 再写 primary，保存 `next_media_seq_reserved`（按 `sequence_reservation_block=128` 预留块）与 `discontinuity_sequence_high_water`（write-ahead），崩溃后丢弃未用预留、只前进不回退。primary 损坏/读取失败时优先恢复校验通过的 backup；无有效 backup 时使用 epoch 派生安全高水位，绝不回退到 0；只有没有任何状态或历史证据的真正首次启动才从 0 开始。状态写失败时停止发布新分片并保住旧 playlist/旧 TS，每 5s 重试持久化。
+- 序列状态保存在独立持久化目录 `<runtime>/state/channels/<actor_id>.json`（或 `state_dir`），并写可靠备份 `<actor_id>.json.bak`，不在 `Registry::shutdown_all` 清理的 `<runtime>/hls` 下：每频道单写者 + `flock` 文件锁 + epoch；每次发布前先原子写入并 fsync backup 再写 primary，保存 `next_media_seq_reserved`（按 `sequence_reservation_block=128` 预留块）与 `discontinuity_sequence_high_water`（write-ahead），崩溃后丢弃未用预留、只前进不回退。primary 损坏/读取失败时优先恢复校验通过的 backup；无有效 backup 时使用 epoch 派生安全高水位，绝不回退到 0；只有没有任何状态或历史证据的真正首次启动才从 0 开始。状态写失败时停止发布新分片并保住旧 playlist/旧 TS，每 5s 重试持久化；启动时 sequence store 打开失败（例如临时锁冲突）不会永久丢分片，actor 会按 1s/2s/4s/…/30s 退避重新打开并恢复已持久化高水位。
 - `MEDIA-SEQUENCE` 单调递增；切换、重建 producer 或新 session 首片前写 `#EXT-X-DISCONTINUITY`；旧 discontinuity 滑出窗口时递增 `EXT-X-DISCONTINUITY-SEQUENCE`；跨进程重启按已持久化高水位继续。
 - 分片窗口淘汰后仍保留 `segment_retention_seconds=30`；失败/切换期间保留 `failed_session_retention_seconds=60`，避免 retention 边界 404；切换期间旧窗口继续可读。
-- HTTP：playlist 返回 `application/vnd.apple.mpegurl; charset=utf-8`、`Cache-Control: no-cache, max-age=0, must-revalidate`、`Pragma: no-cache` 和显式 `Content-Length`；segment 返回 `video/mp2t`、`Cache-Control: public, max-age=60, immutable`、`Accept-Ranges: bytes`，支持 HEAD、Range/206/416；容量耗尽、无可用源或等待超时返回 503 + `Retry-After: 2` + `Cache-Control: no-store`。首次 playlist 请求最多等待 `playlist_wait_seconds=1.5`，不阻塞 30s。
+- HTTP：playlist 返回 `application/vnd.apple.mpegurl; charset=utf-8`、`Cache-Control: no-cache, max-age=0, must-revalidate`、`Pragma: no-cache` 和显式 `Content-Length`；segment 返回 `video/mp2t`、`Cache-Control: public, max-age=60, immutable`、`Accept-Ranges: bytes`，支持 HEAD、Range/206/416；容量耗尽、无可用源或等待超时返回 503 + `Retry-After: 2` + `Cache-Control: no-store`。首次 playlist 请求最多等待 `playlist_wait_seconds=10`（冷启动需要 ffmpeg 启动 + 至少两个 2s 分片，并留出一次 QSV→CPU 回退余量；旧 1.5s 会让冷频道首次 `/hls` 直接 503），不阻塞 30s。
 - 脱敏：统一由 `src/secrets`（`display_url`/`url_hash`/`redact_json`/`redact_text`）提供单一真源；`/api/runtime`、`/api/candidates`、`recent_switches`、错误响应、日志、`check-config --probe`/`dump-ids` 输出中的 URL 一律去掉 userinfo/query/fragment，header 值不输出。`ActiveSourceSnapshot` 以 `url_display` + `url_hash`（`sha256:`）为准，兼容字段 `url` 也只承载脱敏展示值。原始候选 URL/headers 来自受限 secret store（`candidate-secrets.v1.json`，0600），只在内存中供 producer/actor 使用。
 - 运行快照新增 `last_error_class`、`reconnect_attempt`、`next_retry_at`/`next_retry_in_seconds`、`startup_started_at`/`startup_ready_ms`/`ready_at`、`grace_remaining_ms`、`output_fingerprint`、`copy_no_failover_override`、`copy_verified_candidates`、`segments_published_total`/`segments_dropped_total`/`segments_rejected_total`、`producer_restarts_total`、`reconnect_total`、`failed_idle_total`、`recovered_total`、`sequence_persist_fail_total`、`sequence_regression_total` 与 HTTP 请求/503/Range/404 计数；原有字段保持兼容。
 
@@ -359,7 +363,7 @@ failed_idle_retry_initial_seconds = 2.0
 failed_idle_retry_max_seconds = 300.0
 failed_idle_retry_jitter_pct = 20.0
 stable_reset_seconds = 60.0
-playlist_wait_seconds = 1.5
+playlist_wait_seconds = 10.0
 playlist_cache_control = "no-cache, max-age=0, must-revalidate"
 segment_cache_control = "public, max-age=60, immutable"
 retry_after_seconds = 2
