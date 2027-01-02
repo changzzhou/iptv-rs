@@ -536,6 +536,16 @@ pub fn commit_generation(
 /// On failure the previous pointer and top-level mirrors are restored. It is
 /// impossible to move the pointer without re-mirroring.
 pub fn rollback_to_generation(output_dir: &Path, target_run_id: &str) -> Result<RollbackOutcome> {
+    rollback_to_generation_with_runtime_dir(output_dir, target_run_id, None)
+}
+
+/// Forced rollback with an explicit runtime directory hosting the restricted
+/// secret store (used by `iptv-rs rollback --runtime-dir`).
+pub fn rollback_to_generation_with_runtime_dir(
+    output_dir: &Path,
+    target_run_id: &str,
+    runtime_dir: Option<&Path>,
+) -> Result<RollbackOutcome> {
     validate_run_id(target_run_id)?;
     let generations_dir = output_dir.join(GENERATIONS_DIR);
     fs::create_dir_all(&generations_dir)?;
@@ -544,7 +554,7 @@ pub fn rollback_to_generation(output_dir: &Path, target_run_id: &str) -> Result<
     let previous_pointer = read_pointer_lenient(output_dir);
     let target = verify_generation(output_dir, target_run_id)
         .with_context(|| format!("rollback target generation {target_run_id} is not committed"))?;
-    let secrets = load_secrets_for_generation(output_dir, &target)?;
+    let secrets = load_secrets_for_rollback(output_dir, &target, runtime_dir)?;
     validate_generation_secret_refs(&target, &secrets)?;
     let expected = expected_mirror_files(&target, &secrets).with_context(|| {
         format!("rollback target {target_run_id} references secrets that are missing from the secret store")
@@ -564,13 +574,22 @@ pub fn rollback_to_generation(output_dir: &Path, target_run_id: &str) -> Result<
 /// verifies the mirrors byte for byte. Also repairs an invalid pointer when a
 /// valid previous committed generation can be loaded.
 pub fn repair_mirrors(output_dir: &Path) -> Result<RollbackOutcome> {
+    repair_mirrors_with_runtime_dir(output_dir, None)
+}
+
+/// Re-mirrors with an explicit runtime directory hosting the restricted
+/// secret store (used by `iptv-rs repair-mirrors --runtime-dir`).
+pub fn repair_mirrors_with_runtime_dir(
+    output_dir: &Path,
+    runtime_dir: Option<&Path>,
+) -> Result<RollbackOutcome> {
     let generations_dir = output_dir.join(GENERATIONS_DIR);
     fs::create_dir_all(&generations_dir)?;
     let _lock = OutputLock::acquire(&generations_dir.join(".commit.lock"))?;
 
     let loaded = try_load_current(output_dir)?
         .context("no committed generation pointer exists to repair mirrors from")?;
-    let secrets = load_secrets_for_generation(output_dir, &loaded)?;
+    let secrets = load_secrets_for_rollback(output_dir, &loaded, runtime_dir)?;
     validate_generation_secret_refs(&loaded, &secrets)?;
     let expected = expected_mirror_files(&loaded, &secrets)?;
     let previous_pointer = read_pointer_lenient(output_dir);
@@ -868,11 +887,35 @@ fn restore_paths(output_dir: &Path, snapshot: &BTreeMap<String, Option<Vec<u8>>>
 }
 
 /// Reads and validates the secret store for a generation.
+fn load_secrets_for_rollback(
+    output_dir: &Path,
+    target: &LoadedGeneration,
+    runtime_dir: Option<&Path>,
+) -> Result<SecretStore> {
+    let override_path = runtime_dir.map(SecretStore::path);
+    load_secrets_for_generation_with_override(output_dir, target, override_path.as_deref())
+}
+
 pub fn load_secrets_for_generation(
     output_dir: &Path,
     target: &LoadedGeneration,
 ) -> Result<SecretStore> {
-    let path = resolve_secret_store_path(output_dir, Some(&target.manifest.secret_store.path_hint));
+    load_secrets_for_generation_with_override(output_dir, target, None)
+}
+
+/// Loads the secret store for a generation, optionally overriding the path
+/// (for example `IPTV_RS_SECRET_STORE_PATH` or a read-only config mount).
+pub fn load_secrets_for_generation_with_override(
+    output_dir: &Path,
+    target: &LoadedGeneration,
+    override_path: Option<&Path>,
+) -> Result<SecretStore> {
+    let path = match override_path {
+        Some(path) => path.to_path_buf(),
+        None => {
+            resolve_secret_store_path(output_dir, Some(&target.manifest.secret_store.path_hint))
+        }
+    };
     if !path.is_file() {
         bail!(
             "secret store {} is missing for generation {}",
@@ -957,6 +1000,12 @@ fn secret_store_candidates(output_dir: &Path, hint: Option<&str>) -> Vec<PathBuf
     if let Some(hint) = hint.filter(|hint| !hint.trim().is_empty()) {
         let candidate = normalize_path(&output_dir.join(hint));
         candidates.push(candidate);
+    }
+    if let Ok(path) = std::env::var("IPTV_RS_SECRET_STORE_PATH") {
+        let path = path.trim();
+        if !path.is_empty() {
+            candidates.push(PathBuf::from(path));
+        }
     }
     if let Ok(runtime) = std::env::var("IPTV_RS_RUNTIME_DIR") {
         let runtime = runtime.trim();

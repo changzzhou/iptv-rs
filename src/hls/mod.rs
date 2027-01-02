@@ -5,7 +5,6 @@ pub mod channel_actor;
 pub mod error;
 pub mod output_profile;
 pub mod producer;
-pub mod redact;
 pub mod registry;
 pub mod segment_store;
 pub mod sequence_state;

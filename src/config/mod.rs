@@ -16,6 +16,9 @@ use anyhow::{Context, Result, bail};
 use chrono::NaiveTime;
 use chrono_tz::Tz;
 
+use crate::catalog::CatalogLoadOptions;
+use crate::identity::AmbiguousLegacyPolicy;
+
 pub use new_settings::CliOverrides;
 
 /// How the M4 scheduler chooses the next update.
@@ -145,6 +148,11 @@ pub struct Settings {
     pub config_dir: Option<PathBuf>,
     pub candidates_file: Option<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
+    /// Explicit restricted secret store path (`candidate-secrets.v1.json`).
+    /// Defaults to the generation's `path_hint` / `IPTV_RS_RUNTIME_DIR`.
+    pub secret_store_path: Option<PathBuf>,
+    /// Ambiguous legacy identifier resolution policy (`first` or `reject`).
+    pub ambiguous_legacy_policy: AmbiguousLegacyPolicy,
     pub public_url: Option<String>,
     pub segment_seconds: f64,
     pub holdback_seconds: f64,
@@ -272,6 +280,8 @@ impl Default for Settings {
             config_dir: None,
             candidates_file: None,
             runtime_dir: None,
+            secret_store_path: None,
+            ambiguous_legacy_policy: AmbiguousLegacyPolicy::First,
             public_url: None,
             segment_seconds: 2.0,
             holdback_seconds: 4.0,
@@ -653,6 +663,14 @@ impl Settings {
         })
     }
 
+    /// Returns the catalog load options derived from the serve settings.
+    pub fn catalog_load_options(&self) -> CatalogLoadOptions {
+        CatalogLoadOptions {
+            ambiguous_legacy_policy: self.ambiguous_legacy_policy,
+            secret_store_path: self.secret_store_path.clone(),
+        }
+    }
+
     /// Returns the configured runtime directory or a unique temporary path.
     pub fn effective_runtime_dir(&self) -> PathBuf {
         self.runtime_dir.clone().unwrap_or_else(|| {
@@ -669,6 +687,10 @@ mod tests {
     use std::fs;
 
     use tempfile::tempdir;
+
+    use std::path::{Path, PathBuf};
+
+    use crate::identity::AmbiguousLegacyPolicy;
 
     use super::{CliOverrides, HlsProfile, Settings, TranscodeMode};
 
@@ -960,6 +982,60 @@ mod tests {
             }
             .validate()
             .is_err()
+        );
+    }
+    #[test]
+    fn ambiguous_policy_and_secret_store_load_from_toml_ini_and_cli() {
+        let directory = tempdir().expect("temp dir must be created");
+        fs::write(
+            directory.path().join("iptv-rs.toml"),
+            "[hls]\nambiguous_legacy_policy = \"reject\"\n\
+             [runtime]\nsecret_store_path = \"/run/secrets/iptv-rs/candidate-secrets.v1.json\"\n",
+        )
+        .expect("toml fixture must be written");
+        fs::write(
+            directory.path().join("config.ini"),
+            "[Settings]\nambiguous_legacy_policy = first\n",
+        )
+        .expect("ini fixture must be written");
+
+        // config.ini overrides iptv-rs.toml; runtime.secret_store_path from TOML
+        // remains unless overridden.
+        let settings = Settings::load(CliOverrides {
+            config_dir: Some(directory.path().to_path_buf()),
+            ..CliOverrides::default()
+        })
+        .expect("settings");
+        assert_eq!(
+            settings.ambiguous_legacy_policy,
+            AmbiguousLegacyPolicy::First
+        );
+        assert_eq!(
+            settings.secret_store_path.as_deref(),
+            Some(Path::new("/run/secrets/iptv-rs/candidate-secrets.v1.json"))
+        );
+        let options = settings.catalog_load_options();
+        assert_eq!(
+            options.ambiguous_legacy_policy,
+            AmbiguousLegacyPolicy::First
+        );
+        assert_eq!(options.secret_store_path, settings.secret_store_path);
+
+        // CLI overrides both files.
+        let settings = Settings::load(CliOverrides {
+            config_dir: Some(directory.path().to_path_buf()),
+            ambiguous_legacy_policy: Some(AmbiguousLegacyPolicy::Reject),
+            secret_store_path: Some(PathBuf::from("/tmp/override-secrets.json")),
+            ..CliOverrides::default()
+        })
+        .expect("settings with cli overrides");
+        assert_eq!(
+            settings.ambiguous_legacy_policy,
+            AmbiguousLegacyPolicy::Reject
+        );
+        assert_eq!(
+            settings.secret_store_path,
+            Some(PathBuf::from("/tmp/override-secrets.json"))
         );
     }
 }

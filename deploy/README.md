@@ -1,189 +1,146 @@
-# iptv-rs M5：28001 并行验证与 28000 生产切换
+# iptv-rs Gate A 部署说明（28000 生产 / 28001 并行验证）
 
 本目录给出两套 compose 样例：
 
 - `deploy/compose.28001.yml`：28001 并行验证实例（`iptv-rs-m5`），不触碰 28000 生产。
-- `deploy/compose.28000.yml`：28000 生产切换样例（`iptv-rs`），**只写文件、不自动上线**，必须 owner 批准后手工执行。
+- `deploy/compose.28000.yml`：28000 生产样例（`iptv-rs`），**只写文件、不自动上线**，必须 owner 批准后手工执行。
 
-约定：
+## Gate A 目录与挂载约定
 
-- 镜像：`iptv-rs:m5`（包含 M3 更新流水线与 M4 EPG/台标/调度/API；本次新增 `/ipv4`、`/ipv6` 兼容路由，默认测速并发 16）。
-- 28001：输出 `/vol2/1000/docker/iptv-rs/output`，runtime `/vol2/1000/docker/iptv-rs/runtime`。
-- 28000：输出 `/vol2/1000/docker/iptv-rs/output-prod`，runtime `/vol2/1000/docker/iptv-rs/runtime-prod`，config 与旧服务同一份（只读挂载 `/vol2/1000/docker/jellyfin/iptv-api/config:/config:ro`）。
-- 始终保留生产 `iptv-api` 容器、镜像与配置，切换前不要删除；不可修改生产 `config/` 或旧 `output/`。
+| 目录（宿主机） | 容器路径 | 内容 | 挂载方式 |
+|---|---|---|---|
+| `output` / `jellyfin/iptv-api/output` | `/output` | `current.json`、`generations/<run_id>/`（不可变 generation）、顶层兼容镜像 `result.*`/`hls.*`/`data/*` | serve 读写（只读使用，实际由 update 写）；update 读写 |
+| `runtime` / `runtime-prod` | `/runtime` | HLS 临时分片、序列状态 `state/`（`IPTV_RS_RUNTIME_DIR`） | serve 读写；**不存放密钥** |
+| `secrets` / `secrets-prod` | `/run/secrets/iptv-rs` | `candidate-secrets.v1.json`（0600，原始上游 URL 与请求头） | **serve 只读 `:ro`**；update 读写 |
 
-## 1. 同步源码并构建镜像
+- 原始上游 URL / headers 只进入受限 secret store（`candidate-secrets.v1.json`，0600），不进入 generation、候选池、metadata、identity、日志或运维 API；顶层 legacy `result.txt`/`result.m3u` 作为 IPTV 产品输出由 update 从 generation 展开写入，旧二进制继续消费它们。
+- serve 通过 `IPTV_RS_SECRET_STORE_PATH=/run/secrets/iptv-rs/candidate-secrets.v1.json` 只读解析 secret；`/m3u`、`/hls`、`/content` 等新服务路由读取 `output/current.json` 指向的 generation（并在内存中展开 secret 占位符），并在 generation 损坏时回退到上一个 committed generation。
+- serve 进程内调度器在 compose 中用 `IPTV_RS_OPEN_UPDATE=false` 关闭：只读 secret 挂载下不让 serve 写 output/secrets；更新由独立的 `iptv-rs-update`（28000）/`iptv-rs-m5-update`（28001）one-shot 服务或宿主机 cron 触发。
+- `deploy/compose.28000.yml` / `deploy/compose.28001.yml` 未使用 env 文件；镜像/目录/环境变量都直接写在 compose 中，如需覆盖请在部署机本地复制修改，不要把含密钥的文件提交进仓库。
 
-在开发机仓库根目录：
+## 1. 构建镜像
 
 ```bash
-# 可选：备份 NAS 上旧的 M2 源码
-ssh zhouchang@192.168.2.25 'rm -rf /vol2/1000/docker/iptv-rs-src.bak-m2 && mv /vol2/1000/docker/iptv-rs-src /vol2/1000/docker/iptv-rs-src.bak-m2 2>/dev/null || true'
+# 可选：备份 NAS 上旧的源码
+ssh zhouchang@192.168.2.25 'rm -rf /vol2/1000/docker/iptv-rs-src.bak && mv /vol2/1000/docker/iptv-rs-src /vol2/1000/docker/iptv-rs-src.bak 2>/dev/null || true'
 git archive HEAD | gzip | ssh zhouchang@192.168.2.25 \
   'mkdir -p /vol2/1000/docker/iptv-rs-src && tar -xzf - -C /vol2/1000/docker/iptv-rs-src'
-```
 
-在 NAS 上（docker 需要 sudo）：
-
-```bash
+# NAS 上（docker 需要 sudo）
 printf '%s\n' "$DOCKER_SUDO_PASSWORD" | sudo -S -p '' \
-  docker build -t iptv-rs:m5 /vol2/1000/docker/iptv-rs-src
+  docker build -t iptv-rs:m8 /vol2/1000/docker/iptv-rs-src
 
-mkdir -p /vol2/1000/docker/iptv-rs/runtime /vol2/1000/docker/iptv-rs/output
+# 28001 并行验证目录
+sudo mkdir -p /vol2/1000/docker/iptv-rs/{output,runtime,secrets}
+# 28000 生产目录（只在 owner 批准后创建/使用）
+sudo mkdir -p /vol2/1000/docker/iptv-rs/{secrets-prod,runtime-prod}
 ```
 
-无需给 Dockerfile 增加 apk 包（现有 `musl-dev` + `ffmpeg` + `intel-media-driver` + `onevpl-intel-gpu` 已覆盖 M3/M4 依赖）。
+`candidate-secrets.v1.json` 由 `update` 原子写入并设置为 0600（文件属主为容器内运行用户）。
+建议部署前把 `secrets`/`secrets-prod` 目录权限设为仅运行用户可访问（`chmod 700`）。
 
-## 2. 预跑一轮完整 update
-
-`config.ini`/`user_config.ini` 已是 `speed_test_mode = full`、`open_epg = True`，`update` 默认 `speed_test_limit=0` 时并发 16（可用 `--concurrency N` 覆盖；完整运行约 16–17 分钟）。
-
-28001 验证用输出：
+## 2. 预跑一轮 update（写入 generation + secret store）
 
 ```bash
+# 28001（compose one-shot，profile=update）
+sudo docker compose -f /vol2/1000/docker/iptv-rs-src/deploy/compose.28001.yml \
+  run --rm iptv-rs-m5-update
+
+# 或者等价 docker run：
 printf '%s\n' "$DOCKER_SUDO_PASSWORD" | sudo -S -p '' docker run --rm \
   --name iptv-rs-m5-update \
   -e TZ=Asia/Shanghai -e PUBLIC_URL=http://home.lan:28001 \
+  -e IPTV_RS_RUNTIME_DIR=/run/secrets/iptv-rs \
   -v /vol2/1000/docker/jellyfin/iptv-api/config:/config:ro \
   -v /vol2/1000/docker/iptv-rs/output:/output \
-  iptv-rs:m5 update --config-dir /config --output-dir /output --mode full
+  -v /vol2/1000/docker/iptv-rs/secrets:/run/secrets/iptv-rs \
+  iptv-rs:m8 update --config-dir /config --output-dir /output --mode full
 ```
 
-> `PUBLIC_URL` 决定 `result.m3u` / `hls.txt` / `hls.m3u` / `epg.xml` 中的对外地址；28001 用 `http://home.lan:28001`，28000 用 `http://home.lan:28000`。
+更新成功后会产生：
 
-如果 NAS 上还留着旧 M5-lite 的 `iptv-rs-m2` 容器（也占 28001），启动 m5 前先停掉：
+- `/output/current.json` + `/output/generations/<run_id>/`（`manifest.v1.json`、`result.txt`/`result.m3u` 占位符、`hls.txt`/`hls.m3u`、`data/candidate-pool.v1.json`、`data/candidate-metadata.json`）
+- `/output/result.*`、`/output/hls.*` 等旧消费者兼容镜像（展开后的 IPTV 产品输出）
+- `/output/data/catalog.reload`（运行中的 serve 下一次请求触发 reload）
+- `/run/secrets/iptv-rs/candidate-secrets.v1.json`（0600）
+
+`PUBLIC_URL` 决定 `result.m3u` / `hls.txt` / `hls.m3u` / `epg.xml` 中的对外地址；28001 用 `http://home.lan:28001`，28000 用 `http://home.lan:28000`。
+
+## 3. 启动 serve
+
+28001 并行验证：
 
 ```bash
-printf '%s\n' "$DOCKER_SUDO_PASSWORD" | sudo -S -p '' docker rm -f iptv-rs-m2
+sudo docker compose -f /vol2/1000/docker/iptv-rs-src/deploy/compose.28001.yml up -d
 ```
 
-## 3. 启动 28001 并行验证
+28000 生产（**owner 批准后**；先停旧 `iptv-api` 但保留容器）：`sudo docker compose -f /vol2/1000/docker/iptv-rs-src/deploy/compose.28000.yml up -d`。也可以不启容器、只在宿主机直接跑 `iptv-rs serve`。
 
-方式 A（与实测一致，docker run）：
+- 监听：`--listen 0.0.0.0:28001` 在 Gate A 下会显式绑定 `[::]:28001` 且 `IPV6_V6ONLY=0`（IPv4/IPv6 双栈）；健康检查仍用 `http://127.0.0.1:28001/stat`。
+- 只读 secret：serve 挂载 `/run/secrets/iptv-rs:ro` + `IPTV_RS_SECRET_STORE_PATH`。
+- 多实例并发更新/回滚由 `output/generations/.commit.lock` 串行化；不要在 update 进行中手工删 `generations/` 或 `current.json`。
 
-```bash
-printf '%s\n' "$DOCKER_SUDO_PASSWORD" | sudo -S -p '' docker run -d \
-  --name iptv-rs-m5 \
-  --restart=no \
-  -p 28001:28001 \
-  --device /dev/dri \
-  --group-add 44 \
-  --group-add 105 \
-  -v /vol2/1000/docker/jellyfin/iptv-api/config:/config:ro \
-  -v /vol2/1000/docker/iptv-rs/output:/output \
-  -v /vol2/1000/docker/iptv-rs/runtime:/runtime \
-  -e TZ=Asia/Shanghai \
-  -e PUBLIC_URL=http://home.lan:28001 \
-  -e IPTV_RS_RUNTIME_DIR=/runtime \
-  -e IPTV_RS_FFMPEG_PATH=/usr/bin/ffmpeg \
-  -e IPTV_RS_FFPROBE_PATH=/usr/bin/ffprobe \
-  -e IPTV_RS_UPDATE_STARTUP=false \
-  iptv-rs:m5 serve \
-  --output-dir /output \
-  --config-dir /config \
-  --listen 0.0.0.0:28001 \
-  --public-url http://home.lan:28001
-```
-
-方式 B（compose，等价于上面）：
+## 4. 验证 28001 / 28000
 
 ```bash
-cd /vol2/1000/docker/iptv-rs-src
-sudo docker compose -f deploy/compose.28001.yml up -d
-```
-
-> 生产配置 `update_startup=True`；验证实例已手工预跑 update，compose 用 `IPTV_RS_UPDATE_STARTUP=false` 覆盖，避免启动瞬间再次触发全量更新。调度器仍按 `update_interval=12h` 运行。
-
-## 4. 验证 28001
-
-```bash
-# 状态与常规端点
-for p in /m3u /hls/m3u /txt /epg/epg.xml /epg/epg.gz /logo/CCTV-1.png /log/result /log/speed-test; do
-  curl -sS -o /dev/null -w "$p %{http_code} %{content_type}\n" "http://home.lan:28001$p"
+base=http://home.lan:28001
+# 常规端点
+for p in /m3u /hls/m3u /txt /content /epg/epg.xml /epg/epg.gz /logo/CCTV-1.png /log/result /log/speed-test; do
+  curl -sS -o /dev/null -w "$p %{http_code} %{content_type}\n" "$base$p"
 done
-# 分协议兼容路由（新增；没有对应 ipv6 输出时应为 404）
+# 分协议兼容路由（没有对应 ipv6 输出时按 generation 内容返回 404）
 for p in /ipv4 /ipv4/m3u /ipv4/txt /hls/ipv4 /hls/ipv4/m3u /hls/ipv4/txt \
          /ipv6 /ipv6/m3u /ipv6/txt /hls/ipv6 /hls/ipv6/m3u /hls/ipv6/txt; do
-  curl -sS -o /dev/null -w "$p %{http_code} %{content_type}\n" "http://home.lan:28001$p"
+  curl -sS -o /dev/null -w "$p %{http_code} %{content_type}\n" "$base$p"
 done
-# 确认 M3U 内地址使用 28001
-curl -sS http://home.lan:28001/hls/m3u | head -3
-# 运维 API 仅 loopback（宿主机/公网为 403）：在容器内查询
-sudo docker exec iptv-rs-m5 wget -qO- http://127.0.0.1:28001/api/runtime | jq '{encoder,profile,active_count,available_slots}'
-sudo docker stats --no-stream iptv-rs-m5
-sudo docker logs --tail 100 iptv-rs-m5
+# 运维 API 仅 loopback：在容器内查询
+sudo docker exec iptv-rs-m5 wget -qO- http://127.0.0.1:28001/api/generation | head -c 500; echo
+sudo docker exec iptv-rs-m5 wget -qO- http://127.0.0.1:28001/api/candidates | head -c 500; echo
+sudo docker exec iptv-rs-m5 wget -qO- http://127.0.0.1:28001/api/runtime | jq '{encoder,profile,active_count,available_slots,catalog}'
 ```
 
-起播冒烟：从 `hls.m3u` 取一个 `/hls/<id>.m3u8`，等首个 playlist 返回后确认 `#EXT-X-TARGETDURATION`、初始 2 个分片（hold-back 6s）与 `buffer_occupancy_seconds=6.0`；再用 ffmpeg 拉 30s 解码 0 error。
+Gate A 语义自检：
 
-## 5. 停止 28001 / 回滚
+- `/hls/<canonical_channel_id>.m3u8`、`/hls/<legacy_candidate_id>.m3u8`、`/hls/<legacy_channel_key>.m3u8` 都能路由到同一频道；`/hls/m3u` 默认按 `legacy_hls_listing=true` 输出，冲突 legacy id 改用 canonical URL。
+- `ambiguous_legacy_policy=first`（默认）：歧义 legacy URL 仍路由到首个映射，响应带 `X-Iptv-Ambiguous: true` / `X-Iptv-Canonical-Channel-Id`，`/api/runtime` 与 `/api/candidates` 标出 `ambiguous_legacy_ids`。
+- `ambiguous_legacy_policy=reject`：歧义 legacy URL 返回 **410 Gone** + `{"error_code":"ambiguous_legacy_id", "canonical_paths":[...], "migration_hint": "..."}`，不会误播或返回无关 404。
+- `/api/runtime`、`/api/candidates`、日志、错误响应不得出现原始 URL query/fragment/userinfo 或 headers 值；原始 URL 只存在于只读 secret store 与内存中的 producer/actor。
+
+## 5. 定时 update / 回滚 / 修复镜像
 
 ```bash
-sudo docker stop iptv-rs-m5 && sudo docker rm iptv-rs-m5
-# 或
+# 定时 update（cron / systemd timer 示例，每 12 小时一次；避免与 serve 的只读 secret 冲突）
+0 */12 * * * cd /vol2/1000/docker/iptv-rs-src && \
+  docker compose -f deploy/compose.28000.yml run --rm iptv-rs-update >> /vol2/1000/docker/iptv-rs/update.log 2>&1
+
+# 强制回滚到上一个 generation（重写顶层镜像 + 原子切 current + 写 catalog.reload）
+docker compose -f deploy/compose.28000.yml run --rm iptv-rs-update \
+  rollback --output-dir /output --run-id <run_id> --runtime-dir /run/secrets/iptv-rs
+
+# 校验并从 committed generation 修复顶层 mirror
+docker compose -f deploy/compose.28000.yml run --rm iptv-rs-update \
+  repair-mirrors --output-dir /output --runtime-dir /run/secrets/iptv-rs
+```
+
+- 回滚是强制事务：校验目标 generation hash/schema → 从 secret store 展开顶层镜像 → 逐文件 rename → 写 `catalog.reload` → 原子切 `current.json` → post-commit 校验；任一步失败保留当前 committed generation。
+- 回滚 generation pointer **不会**清空 `runtime/state` 的序列状态。禁止无序列持久化地降级到旧二进制，除非更换端口/URL 或确认客户端缓存过期。
+- `repair-mirrors` 会按当前 committed generation 重新生成顶层镜像；旧二进制读取的顶层文件被破坏时使用。
+
+## 6. 停止 28001 / 回滚 28000
+
+```bash
 sudo docker compose -f /vol2/1000/docker/iptv-rs-src/deploy/compose.28001.yml down
-```
-
-清理验证输出（可选，不影响 28000）：`sudo rm -rf /vol2/1000/docker/iptv-rs/output /vol2/1000/docker/iptv-rs/runtime`。
-
-## 6. 28000 生产切换（仅样例；需 owner 批准）
-
-> 以下步骤不要擅自执行。旧 `iptv-api` 容器保持“停止但保留”，确保 5 分钟内可回滚。
-
-### 6.1 前置检查
-
-1. 28001 验证通过（`docs/m5-validation.md` 与实际 TV 并行观察）。
-2. 确认没有宿主机进程/其它容器直接读取旧输出目录 `/vol2/1000/docker/jellyfin/iptv-api/output`（例如 `jellyfin` compose 里有该挂载）；若有，先决定改指向 `output-prod` 或保留只读共享。
-3. 备份生产 compose 与配置（只读复制，不改原文件）：
-   ```bash
-   cp /vol2/1000/docker/jellyfin/docker-compose.yaml /vol2/1000/docker/jellyfin/docker-compose.yaml.bak-$(date +%Y%m%d-%H%M)
-   ```
-4. 记录旧容器/镜像：`sudo docker ps -a --filter name=iptv-api`、`sudo docker images iptv-api-qsv:20261228`。
-5. 确认 28000 只被 `iptv-api` 占用。
-
-### 6.2 预跑生产输出（不停 28000）
-
-```bash
-mkdir -p /vol2/1000/docker/iptv-rs/output-prod /vol2/1000/docker/iptv-rs/runtime-prod
-sudo docker run --rm --name iptv-rs-prod-update \
-  -e TZ=Asia/Shanghai -e PUBLIC_URL=http://home.lan:28000 \
-  -v /vol2/1000/docker/jellyfin/iptv-api/config:/config:ro \
-  -v /vol2/1000/docker/iptv-rs/output-prod:/output \
-  iptv-rs:m5 update --config-dir /config --output-dir /output --mode full
-```
-
-### 6.3 切换
-
-```bash
-# 1) 停止旧容器（不删除，保留回滚）
-sudo docker stop iptv-api
-# 2) 用 iptv-rs 接管 28000（compose 监听容器内 28001，宿主 28000）
-cd /vol2/1000/docker/iptv-rs-src
-sudo docker compose -f deploy/compose.28000.yml up -d
-# 3) 验证
-curl -sS -o /dev/null -w '%{http_code} %{content_type}\n' http://home.lan:28000/hls/m3u
-curl -sS http://home.lan:28000/hls/m3u | head -3
-sudo docker exec iptv-rs wget -qO- http://127.0.0.1:28001/api/runtime | jq '{encoder,profile,active_count}'
-```
-
-验收：`/m3u`、`/hls/m3u`、`/txt`、`/epg/epg.xml`、`/epg/epg.gz`、`/logo/CCTV-1.png`、`/ipv4/m3u`、`/hls/ipv4/m3u` 均 200 且 content-type 正确；起播一个频道并确认 `encoder=h264_qsv`、hold-back=6s。
-
-### 6.4 回滚（≤5 分钟）
-
-```bash
+# 28000 回滚（≤5 分钟）
 sudo docker compose -f /vol2/1000/docker/iptv-rs-src/deploy/compose.28000.yml down
 sudo docker start iptv-api
 curl -sS -o /dev/null -w '%{http_code}\n' http://home.lan:28000/m3u
 ```
 
-`iptv-rs` 的 `output-prod/` 与 `runtime-prod/` 保留，不覆盖生产旧 `output/`；回滚后旧 `iptv-api` 及旧输出完好。
+`output`、`runtime`、`secrets` 保留不删，便于回滚与审计。
 
-### 6.5 稳定后的清理
+## 7. 仍未验证 / 边界
 
-稳定运行 7 天并获 owner 确认后，再按 `DESIGN.md` §4.2 清理旧 `iptv-api` 容器/镜像、Nginx、`patch/*`；清理前保留 compose 备份。切换当天不要删除旧容器或旧 output。
-
-### 6.6 注意
-
-- `compose.28000.yml` 默认未设置 `IPTV_RS_UPDATE_STARTUP`，沿用配置里的 `True`（与旧 `iptv-api` 重启即更新一致）。如果在 6.2 已预跑 update 且希望切换瞬间不立刻再跑一轮，可在 compose 中启用 `IPTV_RS_UPDATE_STARTUP: "false"`。
-- `PUBLIC_URL` 必须为 `http://home.lan:28000`，否则 M3U/EPG/logo 会指到 28001。
-- QSV 在验证中出现 `incompatible video parameters (5)` 告警但输出可解码；切换后关注 `docker logs iptv-rs` 与真实 TV 长时播放，异常时按 6.4 回滚。
+- 真实电视/App（品牌、型号、系统、App 版本）与 Safari 真机 H5 播放尚未验收；H5 验证页见 `tools/web-hls-verifier/README.md`，其 17 项 Node 测试通过但真实电视矩阵仍待 owner 提供设备。
+- NAS 容器内的 IPv6 双栈实测（宿主 IPv6 路由/防火墙、`::ffff:` 映射地址）与 20 路混合负载资源门限尚未实测。
+- QSV 硬解/硬编只在 Linux NAS 上验证；macOS 开发环境无 QSV。
+- Gate B/C（完整只读 probe 调度、shadow `SourceQuality`、L1 暖备、自动软切）不在 Gate A 范围，默认关闭。

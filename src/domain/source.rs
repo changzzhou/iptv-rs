@@ -43,6 +43,36 @@ pub struct SourceMetadata {
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<f64>,
+    /// H.264/H.265 profile label (`baseline`, `main`, `high`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_profile: Option<String>,
+    /// H.264/H.265 level label (`3.1`, `4.0`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_level: Option<String>,
+    /// Pixel format (`yuv420p`, `yuv420p10le`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pix_fmt: Option<String>,
+    /// Luma bit depth (8, 10, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
+    /// Whether the encoded stream contains B-frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_frames: Option<bool>,
+    /// Closed GOP / keyframe interval in frames when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gop_frames: Option<u32>,
+    /// Video bitrate in kbps when reported by ffprobe or the HLS manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_bitrate_kbps: Option<u32>,
+    /// Audio bitrate in kbps when reported by ffprobe or the HLS manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_bitrate_kbps: Option<u32>,
+    /// Audio sample rate in Hz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sample_rate: Option<u32>,
+    /// Audio channel count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_channels: Option<u8>,
 }
 
 impl SourceMetadata {

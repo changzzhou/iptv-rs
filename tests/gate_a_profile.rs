@@ -204,6 +204,7 @@ async fn copy_copies_video_fingerprint_and_normalizes_audio_to_aac_lc() {
         width: Some(160),
         height: Some(90),
         fps: Some(20.0),
+        ..SourceMetadata::default()
     };
     let (channel, ids) = make_channel_with_metadata(
         "直通",

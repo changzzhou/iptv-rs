@@ -1,5 +1,6 @@
-# M5 并行验证实例（28001）。不会触碰 28000 生产 iptv-api。
-# 用法：先按 deploy/README.md 跑一次 update 写入 /vol2/1000/docker/iptv-rs/output，再 up -d。
+# M5 / Gate A 并行验证实例（28001）。不会触碰 28000 生产 iptv-api。
+# 用法：先按 deploy/README.md 跑一次 update 写入 secrets 与 output，再 up -d。
+# Gate A：serve 只读挂载受限 secret store；update 通过独立 one-shot 服务写入。
 services:
   iptv-rs-m5:
     image: iptv-rs:m5
@@ -16,15 +17,19 @@ services:
       - /vol2/1000/docker/jellyfin/iptv-api/config:/config:ro
       - /vol2/1000/docker/iptv-rs/output:/output
       - /vol2/1000/docker/iptv-rs/runtime:/runtime
+      # Gate A 受限 secret store（candidate-secrets.v1.json, 0600）；serve 只读
+      - /vol2/1000/docker/iptv-rs/secrets:/run/secrets/iptv-rs:ro
     environment:
       TZ: Asia/Shanghai
       PUBLIC_URL: http://home.lan:28001
       IPTV_RS_RUNTIME_DIR: /runtime
+      IPTV_RS_SECRET_STORE_PATH: /run/secrets/iptv-rs/candidate-secrets.v1.json
       IPTV_RS_FFMPEG_PATH: /usr/bin/ffmpeg
       IPTV_RS_FFPROBE_PATH: /usr/bin/ffprobe
-      # 生产 config.ini 为 update_startup=True；验证实例先跑完 update 再启动，
-      # 用环境变量覆盖避免启动瞬间再触发一轮约 16 分钟的全量更新。
+      # serve 不写 output/secrets；更新由 iptv-rs-m5-update 服务或宿主机定时任务执行。
+      IPTV_RS_OPEN_UPDATE: "false"
       IPTV_RS_UPDATE_STARTUP: "false"
+      IPTV_RS_AMBIGUOUS_LEGACY_POLICY: first
     command:
       - serve
       - --output-dir
@@ -43,3 +48,27 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
+
+  # One-shot update：`docker compose -f deploy/compose.28001.yml run --rm iptv-rs-m5-update`
+  iptv-rs-m5-update:
+    image: iptv-rs:m5
+    container_name: iptv-rs-m5-update
+    restart: "no"
+    profiles:
+      - update
+    volumes:
+      - /vol2/1000/docker/jellyfin/iptv-api/config:/config:ro
+      - /vol2/1000/docker/iptv-rs/output:/output
+      - /vol2/1000/docker/iptv-rs/secrets:/run/secrets/iptv-rs
+    environment:
+      TZ: Asia/Shanghai
+      PUBLIC_URL: http://home.lan:28001
+      IPTV_RS_RUNTIME_DIR: /run/secrets/iptv-rs
+    command:
+      - update
+      - --config-dir
+      - /config
+      - --output-dir
+      - /output
+      - --mode
+      - full

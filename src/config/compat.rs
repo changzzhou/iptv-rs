@@ -165,6 +165,18 @@ pub(super) fn apply_ini(settings: &mut Settings, path: &Path) -> Result<()> {
     if let Some(value) = values.get("capacity_returns_503") {
         settings.capacity_returns_503 = parse_bool(value, "capacity_returns_503")?;
     }
+    if let Some(value) = values
+        .get("ambiguous_legacy_policy")
+        .filter(|value| !value.trim().is_empty())
+    {
+        settings.ambiguous_legacy_policy = value.trim().parse().map_err(anyhow::Error::msg)?;
+    }
+    if let Some(value) = values
+        .get("secret_store_path")
+        .filter(|value| !value.trim().is_empty())
+    {
+        settings.secret_store_path = Some(resolve_path(settings, value));
+    }
     Ok(())
 }
 

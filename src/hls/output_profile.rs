@@ -207,11 +207,13 @@ pub fn resolve_target_fps(setting: &str, candidates: &[CandidateSource]) -> Rati
 
 /// Prefilter fingerprint derived from candidate metadata.
 ///
-/// The current `CandidateSource` metadata does not carry every field required
-/// by the final copy gate (pix_fmt, B-frames, GOP, audio rate/channels). Fields
-/// that are unknown stay `None`; the runtime TS validation fills them in from
-/// the first actually verified segment. The data worker can later populate the
-/// missing metadata without changing this interface.
+/// `SourceMetadata` (CandidateRecord/CandidateSource) may carry optional
+/// profile/level/pix_fmt/bit depth/B-frames/GOP/bitrates filled by `update`
+/// from ffprobe or the HLS manifest. Fields that are unknown stay `None`; the
+/// runtime TS validation fills them in from the first actually verified
+/// segment. Metadata that is too incomplete to qualify causes the session to
+/// fall back to normalize conservatively (`from_source_metadata` returns
+/// `None`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyFingerprint {
     pub video_codec: String,
@@ -221,10 +223,17 @@ pub struct CopyFingerprint {
     pub height: Option<u32>,
     pub fps: Option<RationalFps>,
     pub pix_fmt: Option<String>,
+    pub bit_depth: Option<u8>,
     pub b_frames: Option<bool>,
+    /// Closed GOP / keyframe interval in frames (informational for copy).
+    pub gop_frames: Option<u32>,
     pub audio_codec: Option<String>,
     pub audio_sample_rate: Option<u32>,
     pub audio_channels: Option<u8>,
+    /// Audio bitrate in kbps (informational: copy always re-encodes audio).
+    pub audio_bitrate_kbps: Option<u32>,
+    /// Video bitrate in kbps (informational for copy compatibility).
+    pub video_bitrate_kbps: Option<u32>,
 }
 
 impl CopyFingerprint {
@@ -238,13 +247,15 @@ impl CopyFingerprint {
         if codec != "h264" {
             return None;
         }
-        let (video_profile, video_level) = metadata
+        let (parsed_profile, parsed_level) = metadata
             .video_codec
             .as_deref()
             .and_then(parse_avc1_profile_level)
             .map_or((None, None), |(profile, level)| {
                 (Some(profile), Some(level))
             });
+        let video_profile = metadata.video_profile.clone().or(parsed_profile);
+        let video_level = metadata.video_level.clone().or(parsed_level);
         let audio_codec = metadata.audio_codec.as_deref().map(canonical_audio_codec);
         let fps = metadata.fps.and_then(|fps| {
             if (fps - 29.97).abs() < 0.02 {
@@ -260,11 +271,15 @@ impl CopyFingerprint {
             width: metadata.width,
             height: metadata.height,
             fps,
-            pix_fmt: None,
-            b_frames: None,
+            pix_fmt: metadata.pix_fmt.clone(),
+            bit_depth: metadata.bit_depth,
+            b_frames: metadata.b_frames,
+            gop_frames: metadata.gop_frames,
             audio_codec,
-            audio_sample_rate: None,
-            audio_channels: None,
+            audio_sample_rate: metadata.audio_sample_rate,
+            audio_channels: metadata.audio_channels,
+            audio_bitrate_kbps: metadata.audio_bitrate_kbps,
+            video_bitrate_kbps: metadata.video_bitrate_kbps,
         })
     }
 
@@ -283,6 +298,7 @@ impl CopyFingerprint {
             || conflict(&self.width, &other.width)
             || conflict(&self.height, &other.height)
             || conflict(&self.pix_fmt, &other.pix_fmt)
+            || conflict(&self.bit_depth, &other.bit_depth)
             || conflict(&self.b_frames, &other.b_frames)
             || conflict(&self.audio_codec, &other.audio_codec)
             || conflict(&self.audio_sample_rate, &other.audio_sample_rate)
@@ -485,6 +501,7 @@ mod tests {
             width: Some(width),
             height: Some(height),
             fps: Some(fps),
+            ..SourceMetadata::default()
         }
     }
 

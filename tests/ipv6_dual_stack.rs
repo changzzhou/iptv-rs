@@ -11,6 +11,7 @@ use std::time::Duration;
 use iptv_rs::app::{AppState, bind_listener, serve_with_shutdown};
 use iptv_rs::catalog::Catalog;
 use iptv_rs::config::Settings;
+use iptv_rs::domain::channel::{ChannelDefinition, ChannelKey};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
 use socket2::SockRef;
@@ -54,6 +55,10 @@ struct TestServer {
 
 impl TestServer {
     async fn start(listen: SocketAddr) -> Self {
+        Self::start_with_catalog(listen, Catalog::default()).await
+    }
+
+    async fn start_with_catalog(listen: SocketAddr, catalog: Catalog) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let output_dir = dir.path().join("output");
         let runtime_dir = dir.path().join("runtime");
@@ -65,9 +70,7 @@ impl TestServer {
             public_url: Some("http://home.lan:28001".to_string()),
             ..Settings::default()
         };
-        let state = AppState::new(settings, Catalog::default())
-            .await
-            .expect("app state");
+        let state = AppState::new(settings, catalog).await.expect("app state");
         let listener = bind_listener(listen).await.expect("bind test listener");
         let port = listener.local_addr().expect("listener address").port();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -366,5 +369,114 @@ async fn dual_stack_accept_reports_mapped_ipv4_peer_and_specific_v6_is_v6only() 
         v4_connect.is_err(),
         "IPv6-only listener must not accept IPv4 connections"
     );
+    server.stop().await;
+}
+
+/// Gate A HTTP semantics over the explicit dual-stack listener from both
+/// IPv4-mapped (127.0.0.1) and native IPv6 (::1) loopback clients.
+#[tokio::test]
+async fn dual_stack_loopback_serves_gate_a_http_semantics() {
+    if !require_ipv6_loopback("dual_stack_loopback_serves_gate_a_http_semantics").await {
+        return;
+    }
+    let channel = ChannelDefinition {
+        key: ChannelKey::from_names("GateA", "NoSource"),
+        name: "NoSource".to_string(),
+        category: "GateA".to_string(),
+        candidates: Vec::new(),
+    };
+    let channel_key = channel.key.as_str().to_string();
+    let server = TestServer::start_with_catalog(
+        "0.0.0.0:0".parse().expect("listen addr"),
+        Catalog::from_channels(vec![channel]),
+    )
+    .await;
+    let client = client();
+
+    for (label, base) in [
+        ("ipv4", format!("http://127.0.0.1:{}", server.port)),
+        ("ipv6", format!("http://[::1]:{}", server.port)),
+    ] {
+        // Loopback-only Gate A metadata APIs work on both socket families.
+        for path in [
+            "/api/runtime",
+            "/api/generation",
+            "/api/candidates",
+            "/stat",
+        ] {
+            let response = client
+                .get(format!("{base}{path}"))
+                .send()
+                .await
+                .expect("gate a api request");
+            assert_eq!(response.status(), StatusCode::OK, "{label} {path}");
+        }
+        let runtime: Value = client
+            .get(format!("{base}/api/runtime"))
+            .send()
+            .await
+            .expect("runtime")
+            .json()
+            .await
+            .expect("runtime JSON");
+        assert!(
+            runtime["catalog"]["ambiguous_legacy_policy"].is_string(),
+            "{label} runtime catalog: {runtime}"
+        );
+        let candidates: Value = client
+            .get(format!("{base}/api/candidates"))
+            .send()
+            .await
+            .expect("candidates")
+            .json()
+            .await
+            .expect("candidates JSON");
+        assert_eq!(
+            candidates["channels"][0]["channel_key"],
+            channel_key.as_str()
+        );
+
+        // A known channel without candidates returns the Gate A 503 shape
+        // (Retry-After + Cache-Control: no-store + JSON error_code).
+        let unavailable = client
+            .get(format!("{base}/hls/{channel_key}.m3u8"))
+            .send()
+            .await
+            .expect("no-candidate playlist");
+        assert_eq!(
+            unavailable.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{label} no-candidate playlist status"
+        );
+        assert_eq!(
+            unavailable
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+            Some("2"),
+            "{label} Retry-After"
+        );
+        assert_eq!(
+            unavailable
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store"),
+            "{label} Cache-Control"
+        );
+        let body: Value = unavailable.json().await.expect("503 JSON");
+        assert_eq!(body["error_code"], "no_candidates", "{label} {body}");
+
+        // Unknown channel is a JSON 404, not an unrelated HTML/empty response.
+        let missing = client
+            .get(format!("{base}/hls/unknown-channel.m3u8"))
+            .send()
+            .await
+            .expect("unknown playlist");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let body: Value = missing.json().await.expect("404 JSON");
+        assert_eq!(body["error_code"], "channel_not_found", "{label} {body}");
+    }
+
     server.stop().await;
 }

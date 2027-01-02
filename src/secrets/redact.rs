@@ -98,11 +98,17 @@ pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
 pub const REDACTED: &str = "<redacted>";
 
 /// Redacts every URL embedded in free-form text (log lines, error messages
-/// and stored subscription bodies).
+/// and stored subscription bodies), plus credential-like header lines
+/// (`Authorization: ...`, `Cookie: ...`, ...).
 ///
 /// The scanner recognises standard `scheme://` URLs and replaces each one
-/// with [`display_url`]. Non-URL text is preserved unchanged.
+/// with [`display_url`]. Non-URL, non-header text is preserved unchanged.
 pub fn redact_text(text: &str) -> String {
+    let urls_redacted = redact_urls_in_text(text);
+    redact_header_lines(&urls_redacted)
+}
+
+fn redact_urls_in_text(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut output = String::with_capacity(text.len());
     let mut index = 0usize;
@@ -148,6 +154,54 @@ pub fn redact_text(text: &str) -> String {
     output
 }
 
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-token"
+            | "x-auth-token"
+            | "x-access-token"
+    ) || lower.starts_with("x-auth")
+        || lower.starts_with("x-api-key")
+        || lower.starts_with("x-token")
+        || lower.starts_with("x-secret")
+}
+
+/// Masks the value of credential-like `Name: value` lines while keeping the
+/// header name visible for diagnostics.
+fn redact_header_lines(text: &str) -> String {
+    if !text.contains(':') {
+        return text.to_string();
+    }
+    let had_trailing_newline = text.ends_with('\n');
+    let mut out = String::with_capacity(text.len());
+    let mut first = true;
+    for line in text.split('\n') {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        if let Some((name, _)) = line.split_once(':')
+            && is_sensitive_header_name(name)
+        {
+            out.push_str(name.trim());
+            out.push_str(": ");
+            out.push_str(REDACTED);
+            continue;
+        }
+        out.push_str(line);
+    }
+    if had_trailing_newline && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 /// Replaces any explicit secret values inside `text` with a redaction marker.
 pub fn redact_values(text: &str, secrets: &[&str]) -> String {
     let mut output = text.to_string();
@@ -186,6 +240,19 @@ pub fn redact_json(value: &serde_json::Value) -> serde_json::Value {
                 } else if lower == "url" {
                     let redacted = match item {
                         Value::String(url) => Value::String(display_url(url)),
+                        other => redact_json(other),
+                    };
+                    out.insert(key.clone(), redacted);
+                } else if lower == "urls" {
+                    let redacted = match item {
+                        Value::Array(urls) => Value::Array(
+                            urls.iter()
+                                .map(|item| match item {
+                                    Value::String(url) => Value::String(display_url(url)),
+                                    other => redact_json(other),
+                                })
+                                .collect(),
+                        ),
                         other => redact_json(other),
                     };
                     out.insert(key.clone(), redacted);
@@ -259,6 +326,50 @@ mod tests {
         assert_eq!(redacted["url"], "http://host/live.m3u8");
         assert_eq!(redacted["headers"]["Authorization"], "<redacted>");
         assert_eq!(redacted["nested"]["text"], "see http://host/a");
+    }
+
+    #[test]
+    fn rtmp_and_malformed_urls_never_expose_credentials() {
+        assert_eq!(
+            display_url("rtmp://user:pass@host/app/stream?token=1"),
+            "rtmp://host/app/stream"
+        );
+        let unparseable = display_url("not a url?x=1#y");
+        assert!(unparseable.starts_with("url:sha256:"));
+        assert!(!unparseable.contains("x=1"));
+    }
+
+    #[test]
+    fn text_redaction_handles_ffmpeg_stderr_urls_and_auth_headers() {
+        let line = "http://user:pw@example.com/live.m3u8?token=secret: Server returned 503\nAuthorization: Bearer abc.def\nCookie: sid=123\n";
+        let out = redact_text(line);
+        assert!(!out.contains("secret"), "{out}");
+        assert!(!out.contains("pw"), "{out}");
+        assert!(!out.contains("abc.def"), "{out}");
+        assert!(!out.contains("sid=123"), "{out}");
+        assert!(out.contains("http://example.com/live.m3u8"));
+        assert!(out.contains("Authorization: <redacted>"));
+        assert!(out.contains("Server returned 503"));
+    }
+
+    #[test]
+    fn headers_are_masked_and_fingerprint_is_sensitive_to_credentials() {
+        use std::collections::BTreeMap;
+
+        use super::{redact_headers, source_fingerprint};
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Bearer secret".to_string());
+        headers.insert("X-Custom".to_string(), "value".to_string());
+        let redacted = redact_headers(&headers);
+        assert_eq!(redacted["Authorization"], "<redacted>");
+        assert_eq!(redacted["X-Custom"], "<redacted>");
+        let first = source_fingerprint("http://example.com/a?token=1", &headers);
+        let second = source_fingerprint("http://example.com/a?token=1", &headers);
+        let changed = source_fingerprint("http://example.com/a?token=2", &headers);
+        assert_eq!(first, second);
+        assert_ne!(first, changed);
+        assert!(first.starts_with("sha256:"));
     }
 
     #[test]

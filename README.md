@@ -59,6 +59,28 @@ cargo run --release -- serve \
   --update-on-start
 ```
 
+### Gate A：generation 回滚 / 镜像修复 / secret 与歧义策略
+
+```bash
+# 强制回滚到指定 committed generation（校验 hash/schema、展开并原子替换顶层镜像、写 catalog.reload、切 current.json）
+cargo run --release -- rollback --output-dir /path/to/output --run-id <run_id> \
+  [--runtime-dir /run/secrets/iptv-rs]
+
+# 从 current.json 指向的 generation 重新生成/校验顶层兼容镜像（旧二进制读取的文件被破坏时使用）
+cargo run --release -- repair-mirrors --output-dir /path/to/output \
+  [--runtime-dir /run/secrets/iptv-rs]
+
+# 指定只读 secret store 与歧义 legacy URL 策略
+cargo run --release -- serve --output-dir /path/to/output \
+  --secret-store /run/secrets/iptv-rs/candidate-secrets.v1.json \
+  --ambiguous-legacy-policy first   # 或 reject
+```
+
+- `serve` 读取 `output/current.json` 指向的 generation 作为权威：`/m3u`、`/hls`、`/txt`、`/content`、`/hls/m3u`、`/ipv4*`、`/ipv6*` 与 `/api/generation`、`/api/candidates` 都来自 generation/当前 Catalog；只有不存在 `current.json` 的旧部署才回退读顶层镜像。顶层 `result.*`/`hls.*` 仍由 update 写为旧二进制兼容镜像。
+- `ambiguous_legacy_policy=first`（默认）延续首个映射，并在日志、`/api/runtime`、`/api/candidates` 与 `/hls/<legacy>.m3u8` 响应头（`X-Iptv-Ambiguous`、`X-Iptv-Canonical-Channel-Id`）标出歧义；`reject` 对歧义 legacy URL 返回 **410 Gone**（`error_code=ambiguous_legacy_id`，带 canonical 迁移路径列表），不会误播或返回无关 404。
+- 秘密边界：原始上游 URL 与 headers 只保存在受限 secret store（`candidate-secrets.v1.json`，0600，建议只读挂载给 serve），不进入 generation、`candidate-pool.v1.json`、`candidate-metadata.json`、identity registry、日志、`/api/runtime`、`/api/candidates`、错误消息或 `recent_switches`。`ActiveSourceSnapshot` 只暴露 `url_display`（去 userinfo/query/fragment）与 `url_hash`（`sha256:`），兼容字段 `url` 也始终是脱敏展示值。顶层 legacy `result.txt`/`result.m3u` 作为 IPTV 产品输出由 update 在镜像阶段从 generation 占位符展开，可含必要的原始 URL；新服务的 `/m3u` 等路由从 generation 读取并在内存中展开占位符，不把顶层镜像当权威。
+- 候选元数据：`CandidateRecord`/`SourceMetadata` 可选携带 `video_profile`、`video_level`、`pix_fmt`、`bit_depth`、`b_frames`、`gop_frames`、`video_bitrate_kbps`、`audio_bitrate_kbps`、`audio_sample_rate`、`audio_channels`（update 在 ffprobe/HLS `CODECS`/`BANDWIDTH` 可得时填充）；缺失时 `auto` 保守走 normalize，运行时首片 TS 校验仍是最终权威。
+
 ## M3 更新流水线
 
 ```bash
@@ -89,7 +111,13 @@ cargo run --release -- update \
 输出文件（均在 `--output-dir`）：
 
 ```text
-result.txt, result.m3u             # result.m3u 受 open_m3u_result 控制
+current.json                       # 原子 pointer（供新服务读取）
+generations/<run_id>/              # 不可变 generation：manifest.v1.json + 文件校验和 + mirror 清单
+  result.txt, result.m3u           # generation 内为 {{secret:...}} 占位符
+  hls.txt, hls.m3u
+  data/candidate-pool.v1.json      # 全量候选池（无原始 URL/headers）
+  data/candidate-metadata.json     # 候选 codec/resolution/fps 等元数据
+result.txt, result.m3u             # 顶层兼容镜像（旧消费者/IP-TV 产品输出，展开后的原始 URL）
 hls.txt, hls.m3u                    # open_rtmp=True 时生成
 ipv4/{result,hls}.{txt,m3u}        # 有 IPv4 结果时
 ipv6/{result,hls}.{txt,m3u}        # 有 IPv6 结果时
@@ -137,8 +165,9 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 
 `serve` 启动时按以下顺序装载：
 
-1. `--candidates <json>`：测试/手工配置优先。
-2. 否则读取 `--output-dir/result.txt` 和 `--output-dir/hls.txt`：
+1. `--candidates <json>`：测试/手工配置优先（旧 candidates_file 兼容）。
+2. 否则若存在 `--output-dir/current.json`，读取其指向且通过 manifest/文件校验和的不可变 generation（`data/candidate-pool.v1.json`），从受限 secret store 按 `secret_ref` 在内存解析原始 URL/headers；当前 generation 校验失败时自动回退到上一个 committed generation。secret 缺失的候选标记 `secret_missing` 且不可用，不会回退到明文。
+3. 否则（无 pointer 的旧部署/测试夹具）读取 `--output-dir/result.txt` 和 `--output-dir/hls.txt`：
    - `result.txt` 支持 `分类,#genre#` 段、`频道,URL` 行；
    - `hls.txt` 为 `频道,http://.../hls/<id>.m3u8`；
    - 按频道、按出现顺序 zip URL 与 HLS id；
@@ -172,12 +201,13 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 | `GET /hls/<legacy_id>.ts` | 兼容 TS 入口，返回该频道最近已发布分片，支持 Range |
 | `GET /hls/<channel_key>-<seq>.ts` | playlist 内使用的稳定分片 URI，支持 200/206/416、`Accept-Ranges: bytes`、`Cache-Control: no-cache` |
 | `GET /hls/<channel_key>/<seq>.ts` | 备用嵌套分片路径 |
-| `GET /m3u` | 读取 `output-dir/result.m3u` |
-| `GET /hls/m3u` | 读取 `output-dir/hls.m3u` |
-| `GET /txt` | 读取 `output-dir/result.txt` |
-| `GET /hls` | 优先 `hls.m3u`，否则 `hls.txt` |
-| `GET /hls/txt` | 读取 `output-dir/hls.txt` |
-| `GET /content` | 兼容内联结果 |
+| `GET /m3u` | 读取 `current.json` 指向 generation 的 `result.m3u` 并在内存展开 secret 占位符；无 pointer 时回退 `output-dir/result.m3u` |
+| `GET /hls/m3u` | 读取 generation 的 `hls.m3u`（无 pointer 时回退顶层镜像） |
+| `GET /txt` | 读取 generation 的 `result.txt`（同上） |
+| `GET /hls` | 优先 generation 的 `hls.m3u`，否则 `hls.txt` |
+| `GET /hls/txt` | 读取 generation 的 `hls.txt` |
+| `GET /content` | 兼容内联结果（从 generation 读取） |
+| `GET /data/candidate-pool.v1.json`、`GET /data/candidate-metadata.json` | 从 committed generation 读取公开候选池/元数据（无原始 URL/headers）；无 pointer 时回退顶层镜像 |
 | `GET /logo/<filename>` | 从 `logo_dir`（默认 `config/logo`）读取 `png/jpg/jpeg/svg/webp/gif`；缺失 404，清洗后非法/路径穿越/符号链接越界 400 |
 | `GET /epg/epg.xml`、`GET /epg/epg.gz` | 返回 EPG 输出（gz 不二次编码） |
 | `GET /log/result`、`/log/speed-test`、`/log/statistic`、`/log/unmatch` | 默认 `text/plain`；`?format=json` / `jsonl` / `ndjson` 返回 `application/x-ndjson`；有内容 200，否则按 `run_state` 返回 404/202/503/409 |
@@ -188,7 +218,11 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 | `GET /api/epg/status` | **仅 loopback**，返回最近 EPG 抓取状态（从未运行返回 `never_run`） |
 | `GET /api/update/status` | **仅 loopback**，返回 `run_state.json` + 调度器最近/下次运行状态 |
 | `GET /api/runtime/identity` | 仅 loopback 的进程/版本信息 |
-| `POST /api/reload` | **仅 loopback**，立即重新装载 `result.txt`/`hls.txt` catalog |
+| `GET /api/generation` | **仅 loopback**，返回 `current.json` 指向并校验通过的 generation 元数据（run_id/sequence/checksum/fallback/secret 摘要），无 pointer 时 `mode=legacy_mirror` |
+| `GET /api/candidates` | **仅 loopback**，返回脱敏候选池（`url_display`/`url_hash`/`secret_ref`/指纹/metadata）、canonical channel_id 与 `ambiguous_legacy_ids`；不返回原始 URL/headers |
+| `POST /api/reload` | **仅 loopback**，立即重新装载 Catalog（generation 或旧 result/hls） |
+| `GET /hls/<channel_id>.m3u8` | canonical 固定入口；`/hls/<legacy_id>.m3u8`、`/hls/<legacy_channel_key>.m3u8` 为只读 alias |
+| 歧义 legacy id | `first`（默认）：路由到首个映射并标头/日志/API；`reject`：**410 Gone** + 迁移提示，不误播 |
 | 其它 | 404 JSON |
 
 静态文件响应时，会把文件内的 `http://home.lan:28000` 重写为 `--public-url`/`PUBLIC_URL`（用于 28001 并行验证）。
@@ -226,7 +260,7 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 - `MEDIA-SEQUENCE` 单调递增；切换、重建 producer 或新 session 首片前写 `#EXT-X-DISCONTINUITY`；旧 discontinuity 滑出窗口时递增 `EXT-X-DISCONTINUITY-SEQUENCE`；跨进程重启按已持久化高水位继续。
 - 分片窗口淘汰后仍保留 `segment_retention_seconds=30`；失败/切换期间保留 `failed_session_retention_seconds=60`，避免 retention 边界 404；切换期间旧窗口继续可读。
 - HTTP：playlist 返回 `application/vnd.apple.mpegurl; charset=utf-8`、`Cache-Control: no-cache, max-age=0, must-revalidate`、`Pragma: no-cache` 和显式 `Content-Length`；segment 返回 `video/mp2t`、`Cache-Control: public, max-age=60, immutable`、`Accept-Ranges: bytes`，支持 HEAD、Range/206/416；容量耗尽、无可用源或等待超时返回 503 + `Retry-After: 2` + `Cache-Control: no-store`。首次 playlist 请求最多等待 `playlist_wait_seconds=1.5`，不阻塞 30s。
-- 脱敏：`/api/runtime`、`recent_switches`、错误响应和日志中的 URL 一律去掉 userinfo/query/fragment（`ActiveSourceSnapshot.url` 保留为脱敏展示并新增 `url_display`/`url_hash`），header 值不输出；原始凭证输出属于 Gate A 回归测试覆盖项。原始 secret 仍由候选 `headers`/URL 提供，后续由 data worker 的 secret store 接口替换。
+- 脱敏：统一由 `src/secrets`（`display_url`/`url_hash`/`redact_json`/`redact_text`）提供单一真源；`/api/runtime`、`/api/candidates`、`recent_switches`、错误响应、日志、`check-config --probe`/`dump-ids` 输出中的 URL 一律去掉 userinfo/query/fragment，header 值不输出。`ActiveSourceSnapshot` 以 `url_display` + `url_hash`（`sha256:`）为准，兼容字段 `url` 也只承载脱敏展示值。原始候选 URL/headers 来自受限 secret store（`candidate-secrets.v1.json`，0600），只在内存中供 producer/actor 使用。
 - 运行快照新增 `last_error_class`、`reconnect_attempt`、`next_retry_at`/`next_retry_in_seconds`、`startup_started_at`/`startup_ready_ms`/`ready_at`、`grace_remaining_ms`、`output_fingerprint`、`copy_no_failover_override`、`segments_published_total`/`segments_dropped_total`/`segments_rejected_total`、`producer_restarts_total`、`reconnect_total`、`failed_idle_total`、`recovered_total`、`sequence_persist_fail_total`、`sequence_regression_total` 与 HTTP 请求/503/Range/404 计数；原有字段保持兼容。
 
 ## 配置项
@@ -361,6 +395,8 @@ IPTV_RS_INPUT_REALTIME
 IPTV_RS_POLL_INTERVAL_MS
 IPTV_RS_STARTUP_TIMEOUT_SECONDS
 IPTV_RS_RUNTIME_DIR
+IPTV_RS_SECRET_STORE_PATH
+IPTV_RS_AMBIGUOUS_LEGACY_POLICY
 IPTV_RS_HLS_PROFILE
 IPTV_RS_STARTUP_HOLDBACK_SECONDS
 IPTV_RS_STARTUP_MIN_PUBLISHABLE_SEGMENTS
@@ -416,7 +452,7 @@ IPTV_RS_ERROR_LOG_TAIL_LINES
 - **未匹配分类**：`open_unmatch_category` 目前不会把未匹配频道输出到 result；未匹配记录始终写 `log/unmatch.*`。
 - **测速细节**：广告过滤使用无信号/广告/default_video/cctv_off 以及短 `ENDLIST` 规则；未实现截图、按 host 测速缓存、`open_auto_disable_source`、`location`/`isp` 精确归属地/运营商探测；`speed_mib_s` 为 2s/4MiB 窗口采样估算。
 - **本地源范围**：加载模板 URL 与 `local.txt`，未扫描 `config/local/` 目录文件。
-- **ffprobe / 候选元数据**：仅在 HLS 未给分辨率且速度达到阈值时调用；直链无分辨率时也会尝试。只记录宽高、fps、video/audio codec，不执行截图。`update` 将选中候选的元数据写入 `output/data/candidate-metadata.json`，`Catalog::load` 按 `stable_result_id` 恢复；`candidates.json` 也支持这些字段。缺 metadata 时 auto 策略选择 normalize。
+- **ffprobe / 候选元数据**：仅在 HLS 未给分辨率且速度达到阈值时调用；直链无分辨率时也会尝试。记录宽高、fps、video/audio codec，以及可得的 profile/level、pix_fmt、位深、B 帧、视频/音频码率、音频采样率/声道；不执行截图。`update` 把它写入 generation 的 `data/candidate-pool.v1.json` + `data/candidate-metadata.json`（镜像到顶层 `data/`）；`Catalog::load` 按 `stable_result_id` 恢复；`candidates.json` 也支持这些字段。缺 metadata 时 auto 策略保守选择 normalize；GOP 等未测得字段保持 `None`，首片 TS 校验为最终权威。
 - **时间**：`open_update_time` 与 M4 调度均使用配置 `time_zone`（默认 `Asia/Shanghai`）；跨天 `update_times` 已按该时区计算。
 - **重载**：更新后下一条 `/hls/...` 请求会换掉旧 catalog 中的 actor；有活跃流的频道可能短暂重起（M5 生产切换前应再做无损热更新）。
 - `serve` 在提供 `--config-dir` 时按 `open_update/update_startup/update_mode` 自动调度；`--update-on-start` 是监听前的显式 full 强制轮次。`check-config --probe` 与 `update` 会真实访问配置的 URL；本地测试只使用 axum mock。

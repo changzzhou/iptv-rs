@@ -82,11 +82,13 @@ impl TsReport {
             height: self.sps.as_ref().map(|sps| sps.height),
             fps: self.sps.as_ref().and_then(|sps| sps.fps),
             pix_fmt: self.sps.as_ref().map(|sps| sps_pix_fmt(sps).to_string()),
+            bit_depth: self.sps.as_ref().map(|sps| sps.bit_depth_luma),
             b_frames: self
                 .sps
                 .as_ref()
                 .and_then(|sps| sps.max_num_reorder_frames)
                 .map(|reorder| reorder > 0),
+            gop_frames: None,
             audio_codec: self.audio.as_ref().map(|audio| {
                 if audio.profile == 1 {
                     "aac_low".to_string()
@@ -96,6 +98,8 @@ impl TsReport {
             }),
             audio_sample_rate: self.audio.as_ref().map(|audio| audio.sample_rate),
             audio_channels: self.audio.as_ref().map(|audio| audio.channels),
+            audio_bitrate_kbps: None,
+            video_bitrate_kbps: None,
         }
     }
 }
@@ -1185,12 +1189,15 @@ pub struct SegmentProbe {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub pix_fmt: Option<String>,
+    pub bit_depth: Option<u8>,
     pub fps: Option<RationalFps>,
     pub has_b_frames: Option<u32>,
+    pub video_bitrate_kbps: Option<u32>,
     pub audio_codec: Option<String>,
     pub audio_profile: Option<String>,
     pub audio_sample_rate: Option<u32>,
     pub audio_channels: Option<u32>,
+    pub audio_bitrate_kbps: Option<u32>,
     pub duration_seconds: Option<f64>,
 }
 
@@ -1219,6 +1226,22 @@ impl SegmentProbe {
                         .and_then(Value::as_u64)
                         .map(|value| value as u32);
                     probe.pix_fmt = string_value(stream, "pix_fmt");
+                    probe.bit_depth = string_value(stream, "bits_per_raw_sample")
+                        .and_then(|value| value.trim().parse::<u8>().ok())
+                        .or_else(|| {
+                            probe.pix_fmt.as_deref().map(|pix_fmt| {
+                                if pix_fmt.contains("10") {
+                                    10
+                                } else if pix_fmt.contains("12") {
+                                    12
+                                } else {
+                                    8
+                                }
+                            })
+                        });
+                    probe.video_bitrate_kbps = string_value(stream, "bit_rate")
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .map(|bps| (bps / 1000) as u32);
                     probe.fps = string_value(stream, "avg_frame_rate")
                         .and_then(|value| RationalFps::parse(&value))
                         .or_else(|| {
@@ -1238,6 +1261,9 @@ impl SegmentProbe {
                         .get("channels")
                         .and_then(Value::as_u64)
                         .map(|value| value as u32);
+                    probe.audio_bitrate_kbps = string_value(stream, "bit_rate")
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .map(|bps| (bps / 1000) as u32);
                 }
             }
         }
@@ -1397,7 +1423,9 @@ impl SegmentProbe {
             height: self.height,
             fps: self.fps,
             pix_fmt: self.pix_fmt.clone(),
+            bit_depth: self.bit_depth,
             b_frames: self.has_b_frames.map(|count| count > 0),
+            gop_frames: None,
             audio_codec: self.audio_codec.as_ref().map(|codec| {
                 if codec == "aac" {
                     "aac_low".to_string()
@@ -1409,6 +1437,8 @@ impl SegmentProbe {
             audio_channels: self
                 .audio_channels
                 .and_then(|value| u8::try_from(value).ok()),
+            audio_bitrate_kbps: self.audio_bitrate_kbps,
+            video_bitrate_kbps: self.video_bitrate_kbps,
         }
     }
 }
@@ -1422,7 +1452,7 @@ fn string_value(stream: &Value, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn canonical_ffprobe_profile(profile: &str) -> String {
+pub fn canonical_ffprobe_profile(profile: &str) -> String {
     let lower = profile.trim().to_ascii_lowercase();
     match lower.as_str() {
         "constrained baseline" => "baseline".to_string(),

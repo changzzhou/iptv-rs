@@ -31,10 +31,10 @@ use crate::hls::producer::{
     NormalizePipeline, ProducerConfig, ProducerEvent, ProducerHandle, ProducerProfile,
     spawn_producer,
 };
-use crate::hls::redact::{hash_source, redact_text, redact_url};
 use crate::hls::segment_store::SegmentStore;
 use crate::hls::sequence_state::{SequenceStateStore, atomic_write_fsync, resolve_state_dir};
 use crate::hls::ts_validate::{TsRequirements, decode_smoke, probe_segment, validate_ts_bytes};
+use crate::secrets::{display_url, redact_text, url_hash};
 
 /// Lightweight HTTP request counters shared between routes and snapshots.
 #[derive(Debug, Default)]
@@ -244,6 +244,28 @@ impl ChannelHandle {
         let _ = self.commands.try_send(ActorCommand::Touch);
     }
 
+    /// Replaces the channel candidate pool in place.
+    ///
+    /// A running producer is never cancelled: the active source stays
+    /// addressable until the session ends, while new candidates become
+    /// available for failover immediately. Returns `false` if the actor has
+    /// already stopped and could not accept the update.
+    pub async fn update_channel(&self, channel: ChannelDefinition) -> bool {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .commands
+            .send(ActorCommand::UpdateChannel {
+                channel: Box::new(channel),
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.await.is_ok()
+    }
+
     /// Waits asynchronously for a servable playlist (current session, or the
     /// grace window's last complete playlist). Never blocks longer than the
     /// supplied short HTTP wait.
@@ -323,6 +345,12 @@ enum ActorCommand {
     ProbeResult {
         generation: u64,
         result: HttpProbeResult,
+    },
+    /// Hot-update the channel candidate pool without interrupting a running
+    /// producer or resetting sequence/grace/recovery state.
+    UpdateChannel {
+        channel: Box<ChannelDefinition>,
+        reply: oneshot::Sender<()>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -512,6 +540,9 @@ fn empty_snapshot(
 
 struct ChannelActor {
     channel: ChannelDefinition,
+    /// Latest candidate pool from the catalog (never contains retained
+    /// in-flight sources omitted by a newer generation).
+    catalog_candidates: Vec<crate::domain::source::CandidateSource>,
     settings: Arc<Settings>,
     producer_config: ProducerConfig,
     budget: Arc<Semaphore>,
@@ -628,6 +659,7 @@ impl ChannelActor {
         had_previous_session: bool,
         corrupt_recovered: bool,
     ) -> Self {
+        let catalog_candidates = channel.candidates.clone();
         let channel_dir = channel_dir(&producer_config.runtime_dir, &channel.key);
         let segments_dir = channel_dir.join("segments");
         let switch_guard = SwitchGuard::new(
@@ -651,6 +683,7 @@ impl ChannelActor {
         let _ = corrupt_recovered;
         let mut actor = Self {
             channel,
+            catalog_candidates,
             settings,
             producer_config,
             budget,
@@ -783,6 +816,10 @@ impl ChannelActor {
                         Some(ActorCommand::ProbeResult { generation, result }) => {
                             self.handle_probe_result(generation, result).await;
                         }
+                        Some(ActorCommand::UpdateChannel { channel, reply }) => {
+                            self.apply_channel_update(*channel);
+                            let _ = reply.send(());
+                        }
                         Some(ActorCommand::Shutdown { reply }) => {
                             self.stop_session(true).await;
                             let _ = reply.send(());
@@ -871,7 +908,11 @@ impl ChannelActor {
         Ok(())
     }
 
-    fn begin_session(&mut self, now: Instant, recovering_from_failed_idle: bool) {
+    /// Recomputes the session output plan from the current candidate pool.
+    ///
+    /// Only called at session start or while the actor is idle/FailedIdle; an
+    /// active session keeps its pinned output fingerprint until it ends.
+    fn refresh_session_plan(&mut self) {
         self.video_strategy = resolve_session_strategy(
             self.settings.transcode_mode,
             &self.channel.candidates,
@@ -884,9 +925,150 @@ impl ChannelActor {
             &self.channel.candidates,
             self.settings.copy_min_verified_candidates,
         );
-        self.session_copy_fingerprint = None;
         self.copy_no_failover_override =
             self.video_strategy == VideoStrategy::Copy && self.channel.candidates.len() < 2;
+    }
+
+    fn apply_channel_update(&mut self, channel: ChannelDefinition) {
+        if channel.key != self.channel.key {
+            warn!(
+                channel = %self.channel.key,
+                incoming = %channel.key,
+                "ignoring hot channel update for a different channel key"
+            );
+            return;
+        }
+        let old_candidates = std::mem::take(&mut self.channel.candidates);
+        let new_candidates = channel.candidates;
+        self.channel.name = channel.name;
+        self.channel.category = channel.category;
+        self.catalog_candidates = new_candidates;
+
+        let session_active = self.state.is_capacity_user();
+        let mut working = self.catalog_candidates.clone();
+        if session_active {
+            // Keep the active and in-flight switching sources addressable even
+            // if the new catalog pruned them; the producer keeps running until
+            // the session ends and they are dropped from the next session.
+            let mut in_flight = Vec::new();
+            if let Some(index) = self.active_candidate {
+                in_flight.push(index);
+            }
+            if let Some((index, _)) = self.switching_target {
+                in_flight.push(index);
+            }
+            for index in in_flight {
+                if let Some(source) = old_candidates.get(index)
+                    && !working.iter().any(|candidate| candidate.id == source.id)
+                {
+                    working.push(source.clone());
+                }
+            }
+        }
+        let working_for_lookup = working.clone();
+        let remap = |old_index: Option<usize>| -> Option<usize> {
+            old_index
+                .and_then(|index| old_candidates.get(index))
+                .and_then(|source| {
+                    working_for_lookup
+                        .iter()
+                        .position(|candidate| candidate.id == source.id)
+                })
+        };
+
+        // Preserve per-source backoff state keyed by candidate id.
+        let mut backoffs = vec![SourceBackoff::default(); working.len()];
+        for (new_index, candidate) in working.iter().enumerate() {
+            if let Some(old_index) = old_candidates.iter().position(|old| old.id == candidate.id) {
+                backoffs[new_index] = self.backoffs.get(old_index).cloned().unwrap_or_default();
+            }
+        }
+        self.channel.candidates = working;
+        self.backoffs = backoffs;
+
+        self.active_candidate = remap(self.active_candidate);
+        self.previous_candidate = remap(self.previous_candidate);
+        self.switching_target = self.switching_target.and_then(|(index, min_sequence)| {
+            remap(Some(index)).map(|new_index| (new_index, min_sequence))
+        });
+        self.pending_retry = self.pending_retry.and_then(|retry| {
+            remap(Some(retry.candidate)).map(|candidate| PendingRetry { candidate, ..retry })
+        });
+        self.tried_in_round = self
+            .tried_in_round
+            .iter()
+            .filter_map(|index| remap(Some(*index)))
+            .collect();
+        if let Some(group) = &self.copy_group {
+            let remapped: Vec<usize> = group
+                .candidate_indices
+                .iter()
+                .filter_map(|index| remap(Some(*index)))
+                .collect();
+            self.copy_group = Some(CopyGroup {
+                candidate_indices: remapped,
+                fingerprint: group.fingerprint.clone(),
+            });
+        }
+
+        if !session_active {
+            // Idle/FailedIdle: plan the next session from the new pool. Grace
+            // playlist, FailedIdle retry countdown and sequence state are
+            // deliberately preserved.
+            self.refresh_session_plan();
+        }
+        self.publish_snapshot();
+    }
+
+    /// Drops any in-flight source retained only for the finished session so
+    /// the next session starts from the latest catalog pool.
+    fn restore_catalog_candidates(&mut self) {
+        let old_candidates = std::mem::take(&mut self.channel.candidates);
+        let same_pool = old_candidates.len() == self.catalog_candidates.len()
+            && old_candidates
+                .iter()
+                .zip(&self.catalog_candidates)
+                .all(|(left, right)| left.id == right.id);
+        if !same_pool {
+            self.channel.candidates = self.catalog_candidates.clone();
+            let mut backoffs = vec![SourceBackoff::default(); self.channel.candidates.len()];
+            for (index, candidate) in self.channel.candidates.iter().enumerate() {
+                if let Some(old_index) =
+                    old_candidates.iter().position(|old| old.id == candidate.id)
+                {
+                    backoffs[index] = self.backoffs.get(old_index).cloned().unwrap_or_default();
+                }
+            }
+            self.backoffs = backoffs;
+            if let Some(group) = &self.copy_group {
+                let remapped: Vec<usize> = group
+                    .candidate_indices
+                    .iter()
+                    .filter_map(|index| {
+                        old_candidates.get(*index).and_then(|source| {
+                            self.channel
+                                .candidates
+                                .iter()
+                                .position(|candidate| candidate.id == source.id)
+                        })
+                    })
+                    .collect();
+                self.copy_group = Some(CopyGroup {
+                    candidate_indices: remapped,
+                    fingerprint: group.fingerprint.clone(),
+                });
+            }
+        } else {
+            self.channel.candidates = old_candidates;
+        }
+        // The session ended: no previous candidate index survives into the
+        // next session or FailedIdle recovery round.
+        self.previous_candidate = None;
+    }
+
+    fn begin_session(&mut self, now: Instant, recovering_from_failed_idle: bool) {
+        self.refresh_session_plan();
+        self.session_copy_fingerprint = None;
         self.auto_copy_fallback_used = false;
         self.hw_decode_fallback_used = false;
         self.session_visible = false;
@@ -2065,6 +2247,7 @@ impl ChannelActor {
         self.tried_in_round.clear();
         self.attempt_had_segment = false;
         self.attempt_progressed = false;
+        self.restore_catalog_candidates();
         if let Some(render) = self.last_render.take()
             && render.ready
         {
@@ -2126,6 +2309,7 @@ impl ChannelActor {
         self.evicted_files.clear();
         self.mark_all_segments_evicted(Instant::now(), false);
         self.playlist = self.new_playlist();
+        self.restore_catalog_candidates();
         self.state = ChannelState::Idle;
         self.last_access = Instant::now();
         self.publish_snapshot();
@@ -2529,13 +2713,14 @@ impl ChannelActor {
 
     fn source_snapshot(&self, index: usize) -> ActiveSourceSnapshot {
         let candidate = &self.channel.candidates[index];
-        let url_display = redact_url(&candidate.url);
+        let url_display = display_url(&candidate.url);
         ActiveSourceSnapshot {
             index,
             id: candidate.id.clone(),
+            // Compatibility alias: always the redacted display form.
             url: url_display.clone(),
             url_display,
-            url_hash: hash_source(&candidate.url, &candidate.headers),
+            url_hash: url_hash(&candidate.url),
             origin: candidate.origin,
         }
     }
@@ -2688,10 +2873,14 @@ fn merge_copy_fingerprints(report: &CopyFingerprint, probe: &CopyFingerprint) ->
         height: probe.height.or(report.height),
         fps: report.fps.or(probe.fps),
         pix_fmt: probe.pix_fmt.clone().or(report.pix_fmt.clone()),
+        bit_depth: probe.bit_depth.or(report.bit_depth),
         b_frames: probe.b_frames.or(report.b_frames),
+        gop_frames: probe.gop_frames.or(report.gop_frames),
         audio_codec: report.audio_codec.clone().or(probe.audio_codec.clone()),
         audio_sample_rate: report.audio_sample_rate.or(probe.audio_sample_rate),
         audio_channels: report.audio_channels.or(probe.audio_channels),
+        audio_bitrate_kbps: probe.audio_bitrate_kbps.or(report.audio_bitrate_kbps),
+        video_bitrate_kbps: probe.video_bitrate_kbps.or(report.video_bitrate_kbps),
     }
 }
 
@@ -2842,10 +3031,14 @@ mod tests {
             height: Some(720),
             fps: Some(crate::hls::output_profile::RationalFps::new(25, 1)),
             pix_fmt: None,
+            bit_depth: None,
             b_frames: None,
+            gop_frames: None,
             audio_codec: Some("aac_low".to_string()),
             audio_sample_rate: Some(48_000),
             audio_channels: Some(2),
+            audio_bitrate_kbps: None,
+            video_bitrate_kbps: None,
         };
         let probe = crate::hls::output_profile::CopyFingerprint {
             video_codec: "h264".to_string(),
@@ -2855,10 +3048,14 @@ mod tests {
             height: Some(720),
             fps: Some(crate::hls::output_profile::RationalFps::new(25, 1)),
             pix_fmt: Some("yuv420p".to_string()),
+            bit_depth: Some(8),
             b_frames: Some(false),
+            gop_frames: None,
             audio_codec: Some("aac_low".to_string()),
             audio_sample_rate: Some(48_000),
             audio_channels: Some(2),
+            audio_bitrate_kbps: Some(128),
+            video_bitrate_kbps: None,
         };
         let merged = merge_copy_fingerprints(&report, &probe);
         assert_eq!(merged.pix_fmt.as_deref(), Some("yuv420p"));

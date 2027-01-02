@@ -403,6 +403,12 @@ async fn measure_playlist_bytes(
                 if let Some(codecs) = best.codecs.as_deref() {
                     set_codecs_from_attribute(candidate, codecs);
                 }
+                // HLS BANDWIDTH is an upper bound on the variant bitrate; keep
+                // it as a fallback until ffprobe reports the actual stream.
+                if candidate.video_bitrate_kbps.is_none() && best.bandwidth > 0 {
+                    candidate.video_bitrate_kbps =
+                        Some(u32::try_from(best.bandwidth / 1000).unwrap_or(u32::MAX));
+                }
                 let next_url = match current_url.join(&best.uri) {
                     Ok(url) => url,
                     Err(_) => return TestStatus::Unreachable,
@@ -554,7 +560,10 @@ async fn probe_with_ffprobe(
         .arg("-print_format")
         .arg("json")
         .arg("-show_entries")
-        .arg("stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate");
+        .arg(
+            "stream=codec_type,codec_name,profile,level,width,height,pix_fmt,bits_per_raw_sample,\
+             avg_frame_rate,r_frame_rate,has_b_frames,bit_rate,sample_rate,channels",
+        );
     if !headers.is_empty() {
         let header_block = headers
             .iter()
@@ -608,9 +617,57 @@ async fn probe_with_ffprobe(
                             .and_then(serde_json::Value::as_str)
                             .and_then(parse_frame_rate)
                     });
+                candidate.video_profile = stream
+                    .get("profile")
+                    .and_then(serde_json::Value::as_str)
+                    .map(crate::hls::ts_validate::canonical_ffprobe_profile);
+                candidate.video_level = stream
+                    .get("level")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|level| u8::try_from(level).ok())
+                    .map(crate::hls::output_profile::level_name);
+                candidate.pix_fmt = stream
+                    .get("pix_fmt")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
+                candidate.bit_depth = stream
+                    .get("bits_per_raw_sample")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|value| value.trim().parse::<u8>().ok())
+                    .or_else(|| {
+                        candidate.pix_fmt.as_deref().map(|pix_fmt| match pix_fmt {
+                            value if value.contains("10") => 10,
+                            value if value.contains("12") => 12,
+                            _ => 8,
+                        })
+                    });
+                candidate.b_frames = stream
+                    .get("has_b_frames")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|count| count > 0);
+                candidate.video_bitrate_kbps = stream
+                    .get("bit_rate")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|bps| (bps / 1000) as u32);
                 candidate.video_codec = codec_name;
             }
-            Some("audio") => candidate.audio_codec = codec_name,
+            Some("audio") => {
+                candidate.audio_codec = codec_name;
+                candidate.audio_sample_rate = stream
+                    .get("sample_rate")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|value| value.parse::<u32>().ok());
+                candidate.audio_channels = stream
+                    .get("channels")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| u8::try_from(value).ok());
+                candidate.audio_bitrate_kbps = stream
+                    .get("bit_rate")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|bps| (bps / 1000) as u32);
+            }
             _ => {}
         }
     }
@@ -711,6 +768,12 @@ fn set_codecs_from_attribute(candidate: &mut UpdateCandidate, codecs: &str) {
         if lower.starts_with("mp4a") || lower.starts_with("ac-3") || lower.starts_with("opus") {
             candidate.audio_codec = Some(codec.to_string());
         } else {
+            if let Some((profile, level)) =
+                crate::hls::output_profile::parse_avc1_profile_level(codec)
+            {
+                candidate.video_profile.get_or_insert(profile);
+                candidate.video_level.get_or_insert(level);
+            }
             candidate.video_codec = Some(codec.to_string());
         }
     }

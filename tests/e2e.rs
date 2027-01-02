@@ -921,6 +921,7 @@ async fn e2e_auto_mode_copies_uniform_channels_and_normalizes_missing_metadata()
             width: Some(160),
             height: Some(90),
             fps: Some(20.0),
+            ..SourceMetadata::default()
         };
     }
     let (normalize_channel, normalize_ids) = make_channel(

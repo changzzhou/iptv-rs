@@ -336,17 +336,7 @@ fn build_candidate_pool(
                     } else {
                         Some(candidate.status.as_str().to_string())
                     };
-                    let metadata = SourceMetadata {
-                        video_codec: candidate.video_codec.clone(),
-                        audio_codec: candidate.audio_codec.clone(),
-                        width: candidate
-                            .resolution
-                            .and_then(|resolution| u32::try_from(resolution.width).ok()),
-                        height: candidate
-                            .resolution
-                            .and_then(|resolution| u32::try_from(resolution.height).ok()),
-                        fps: candidate.fps.filter(|fps| fps.is_finite()),
-                    };
+                    let metadata = candidate_source_metadata(candidate);
                     CandidateRecord {
                         candidate_id: candidate.id.clone(),
                         legacy_id: candidate.id.clone(),
@@ -392,21 +382,36 @@ fn build_candidate_pool(
     }
 }
 
+/// Maps update-pipeline metadata onto the public candidate metadata schema.
+fn candidate_source_metadata(candidate: &UpdateCandidate) -> SourceMetadata {
+    SourceMetadata {
+        video_codec: candidate.video_codec.clone(),
+        audio_codec: candidate.audio_codec.clone(),
+        width: candidate
+            .resolution
+            .and_then(|resolution| u32::try_from(resolution.width).ok()),
+        height: candidate
+            .resolution
+            .and_then(|resolution| u32::try_from(resolution.height).ok()),
+        fps: candidate.fps.filter(|fps| fps.is_finite()),
+        video_profile: candidate.video_profile.clone(),
+        video_level: candidate.video_level.clone(),
+        pix_fmt: candidate.pix_fmt.clone(),
+        bit_depth: candidate.bit_depth,
+        b_frames: candidate.b_frames,
+        gop_frames: candidate.gop_frames,
+        video_bitrate_kbps: candidate.video_bitrate_kbps,
+        audio_bitrate_kbps: candidate.audio_bitrate_kbps,
+        audio_sample_rate: candidate.audio_sample_rate,
+        audio_channels: candidate.audio_channels,
+    }
+}
+
 fn build_candidate_metadata(channels: &[ChannelPlan]) -> BTreeMap<String, SourceMetadata> {
     let mut metadata: BTreeMap<String, SourceMetadata> = BTreeMap::new();
     for channel in channels {
         for candidate in &channel.candidates {
-            let value = SourceMetadata {
-                video_codec: candidate.video_codec.clone(),
-                audio_codec: candidate.audio_codec.clone(),
-                width: candidate
-                    .resolution
-                    .and_then(|resolution| u32::try_from(resolution.width).ok()),
-                height: candidate
-                    .resolution
-                    .and_then(|resolution| u32::try_from(resolution.height).ok()),
-                fps: candidate.fps.filter(|fps| fps.is_finite()),
-            };
+            let value = candidate_source_metadata(candidate);
             if value != SourceMetadata::default() {
                 metadata.insert(candidate.id.clone(), value);
             }

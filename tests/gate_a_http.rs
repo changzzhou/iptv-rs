@@ -313,6 +313,7 @@ async fn redacts_urls_and_headers_in_runtime_switches_and_error_bodies() {
     );
     let backup_url =
         format!("http://bob:backup-secret@{host}/source/backup/index.m3u8?token=anothersecret");
+    let backup_url_hash = iptv_rs::secrets::url_hash(&backup_url);
     let (channel, ids) = make_channel_with_metadata(
         "脱敏",
         "Secret",
@@ -401,10 +402,10 @@ async fn redacts_urls_and_headers_in_runtime_switches_and_error_bodies() {
     assert!(!display.contains('@'));
     assert!(!display.contains('?'));
     assert_eq!(active["url"].as_str(), Some(display));
-    assert!(
-        active["url_hash"]
-            .as_str()
-            .is_some_and(|hash| hash.len() == 16)
+    assert_eq!(
+        active["url_hash"].as_str(),
+        Some(backup_url_hash.as_str()),
+        "url_hash must come from the shared secrets layer over the raw URL"
     );
     let switches = runtime["recent_switches"].as_array().expect("switches");
     let event = switches.last().expect("switch event");

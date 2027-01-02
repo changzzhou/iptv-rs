@@ -581,7 +581,7 @@ async fn fetch_subscriptions(
                 body,
             }),
             Err(error) => {
-                warn!(url = %source.url, %error, "subscription fetch failed");
+                warn!(url = %crate::secrets::display_url(&source.url), error = %crate::secrets::redact_text(&format!("{error:#}")), "subscription fetch failed");
             }
         }
     }

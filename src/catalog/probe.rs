@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::catalog::Catalog;
 use crate::domain::source::CandidateSource;
+use crate::secrets::{display_url, redact_text, url_hash};
 
 const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 
@@ -15,7 +16,9 @@ const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 pub struct ProbeResult {
     pub channel: String,
     pub id: String,
+    /// Redacted display URL (no userinfo, query or fragment).
     pub url: String,
+    pub url_hash: String,
     pub status: Option<u16>,
     pub playlist_kind: Option<String>,
     pub segments: Option<usize>,
@@ -40,7 +43,8 @@ pub async fn probe_catalog(catalog: &Catalog) -> Vec<ProbeResult> {
                     channel.candidates.iter().map(move |candidate| ProbeResult {
                         channel: channel.name.clone(),
                         id: candidate.id.clone(),
-                        url: candidate.url.clone(),
+                        url: display_url(&candidate.url),
+                        url_hash: url_hash(&candidate.url),
                         status: None,
                         playlist_kind: None,
                         segments: None,
@@ -68,7 +72,8 @@ async fn probe_candidate(
     let mut result = ProbeResult {
         channel: channel.to_string(),
         id: candidate.id.clone(),
-        url: candidate.url.clone(),
+        url: display_url(&candidate.url),
+        url_hash: url_hash(&candidate.url),
         status: None,
         playlist_kind: None,
         segments: None,
@@ -82,7 +87,7 @@ async fn probe_candidate(
     {
         Ok(response) => response,
         Err(error) => {
-            result.error = Some(error.to_string());
+            result.error = Some(redact_text(&error.to_string()));
             return result;
         }
     };
@@ -101,7 +106,7 @@ async fn probe_candidate(
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes,
         Err(error) => {
-            result.error = Some(error.to_string());
+            result.error = Some(redact_text(&error.to_string()));
             return result;
         }
     };

@@ -169,11 +169,21 @@ pub fn router(state: AppState) -> Router {
         .route("/hls/:name", get(routes::serve_hls_file))
         .route("/hls/:channel/:file", get(routes::serve_hls_nested_file))
         .route("/logo/*filename", get(routes::serve_logo))
+        .route(
+            "/data/candidate-pool.v1.json",
+            get(routes::serve_candidate_pool),
+        )
+        .route(
+            "/data/candidate-metadata.json",
+            get(routes::serve_candidate_metadata),
+        )
         .route("/epg/epg.xml", get(routes::serve_epg_xml))
         .route("/epg/epg.gz", get(routes::serve_epg_gz))
         .route("/log/:kind", get(routes::serve_log))
         .route("/api/health", get(routes::api_health))
         .route("/api/runtime", get(routes::api_runtime))
+        .route("/api/generation", get(routes::api_generation))
+        .route("/api/candidates", get(routes::api_candidates))
         .route("/api/rtmp/runtime", get(routes::api_runtime))
         .route("/api/runtime/identity", get(routes::api_identity))
         .route("/api/epg/status", get(routes::api_epg_status))

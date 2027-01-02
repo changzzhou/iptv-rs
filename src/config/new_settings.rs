@@ -11,6 +11,7 @@ use super::compat::{
     normalize_public_url, parse_bool, parse_f64, parse_time_zone, parse_update_times, parse_usize,
 };
 use super::{HlsProfile, Settings, TranscodeMode, UpdateMode};
+use crate::identity::AmbiguousLegacyPolicy;
 
 #[derive(Debug, Clone, Default)]
 pub struct CliOverrides {
@@ -18,6 +19,8 @@ pub struct CliOverrides {
     pub output_dir: Option<std::path::PathBuf>,
     pub candidates_file: Option<std::path::PathBuf>,
     pub runtime_dir: Option<std::path::PathBuf>,
+    pub secret_store_path: Option<std::path::PathBuf>,
+    pub ambiguous_legacy_policy: Option<AmbiguousLegacyPolicy>,
     pub listen: Option<SocketAddr>,
     pub public_url: Option<String>,
     pub segment_seconds: Option<f64>,
@@ -100,6 +103,7 @@ struct HlsSection {
     segment_cache_control: Option<String>,
     retry_after_seconds: Option<u64>,
     capacity_returns_503: Option<bool>,
+    ambiguous_legacy_policy: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -123,6 +127,7 @@ struct RuntimeSection {
     ffmpeg_probesize_bytes: Option<u64>,
     ffmpeg_analyzeduration_us: Option<u64>,
     error_log_tail_lines: Option<usize>,
+    secret_store_path: Option<String>,
 }
 
 pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
@@ -277,6 +282,9 @@ pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
         }
         set_if_some(&mut settings.retry_after_seconds, hls.retry_after_seconds);
         set_if_some(&mut settings.capacity_returns_503, hls.capacity_returns_503);
+        if let Some(value) = hls.ambiguous_legacy_policy {
+            settings.ambiguous_legacy_policy = value.trim().parse().map_err(anyhow::Error::msg)?;
+        }
     }
     if let Some(health) = parsed.health {
         set_if_some(
@@ -330,6 +338,12 @@ pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
             &mut settings.error_log_tail_lines,
             runtime.error_log_tail_lines,
         );
+        if let Some(value) = runtime
+            .secret_store_path
+            .filter(|value| !value.trim().is_empty())
+        {
+            settings.secret_store_path = Some(value.into());
+        }
     }
     Ok(())
 }
@@ -433,6 +447,10 @@ pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
         &mut settings.segment_retention_seconds,
     )?;
     env_optional_path("IPTV_RS_RUNTIME_DIR", &mut settings.runtime_dir)?;
+    env_optional_path("IPTV_RS_SECRET_STORE_PATH", &mut settings.secret_store_path)?;
+    if let Some(value) = non_empty_env("IPTV_RS_AMBIGUOUS_LEGACY_POLICY") {
+        settings.ambiguous_legacy_policy = value.trim().parse().map_err(anyhow::Error::msg)?;
+    }
     env_path("IPTV_RS_FFMPEG_PATH", &mut settings.ffmpeg_path)?;
     env_path("IPTV_RS_FFPROBE_PATH", &mut settings.ffprobe_path)?;
     env_bool(
@@ -760,6 +778,12 @@ pub(super) fn apply_cli(settings: &mut Settings, overrides: CliOverrides) -> Res
     settings.candidates_file = overrides.candidates_file;
     if let Some(value) = overrides.runtime_dir {
         settings.runtime_dir = Some(value);
+    }
+    if let Some(value) = overrides.secret_store_path {
+        settings.secret_store_path = Some(value);
+    }
+    if let Some(value) = overrides.ambiguous_legacy_policy {
+        settings.ambiguous_legacy_policy = value;
     }
     if let Some(value) = overrides.listen {
         settings.listen = value;

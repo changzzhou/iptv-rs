@@ -24,6 +24,7 @@ fn h264_metadata_avc1_42c00a(width: u32, height: u32, fps: f64) -> SourceMetadat
         width: Some(width),
         height: Some(height),
         fps: Some(fps),
+        ..SourceMetadata::default()
     }
 }
 

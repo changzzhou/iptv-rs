@@ -29,7 +29,9 @@ pub use manifest::{
 pub use store::{
     CommitOutcome, GenerationDraft, GenerationFile, LoadedGeneration, RollbackOutcome,
     commit_generation, generation_dir, generation_secret_refs, load_pointer,
-    load_secrets_for_generation, pointer_path, read_generation_file, read_required_generation_file,
-    relative_path, repair_mirrors, resolve_secret_store_path, rollback_to_generation,
-    try_load_current, verify_generation, write_file_atomic,
+    load_secrets_for_generation, load_secrets_for_generation_with_override, pointer_path,
+    read_generation_file, read_required_generation_file, relative_path, repair_mirrors,
+    repair_mirrors_with_runtime_dir, resolve_secret_store_path, rollback_to_generation,
+    rollback_to_generation_with_runtime_dir, try_load_current, verify_generation,
+    write_file_atomic,
 };

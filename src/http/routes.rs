@@ -22,23 +22,18 @@ use tokio_util::io::ReaderStream;
 use crate::app::AppState;
 use crate::domain::channel::ChannelState;
 use crate::hls::channel_actor::{EnsureError, PlaylistWaitError};
-use crate::hls::redact::redact_text;
+use crate::hls::registry::{CompatArtifactError, ResolvedChannel};
 use crate::hls::segment_store::{SegmentEntry, segment_name};
 use crate::http::auth::is_loopback_request;
 use crate::http::errors::{json_error, json_error_with};
 use crate::logo::{LogoLookupError, content_type as logo_content_type, resolve_logo_file};
+use crate::secrets::{display_url, redact_json, redact_text, url_hash};
 
 const LEGACY_PUBLIC_ORIGIN: &str = "http://home.lan:28000";
 
 /// Handles `GET /` by serving `result.m3u` when present, otherwise `result.txt`.
 pub async fn serve_root(State(state): State<AppState>) -> Response {
-    if state
-        .registry
-        .settings()
-        .output_dir
-        .join("result.m3u")
-        .exists()
-    {
+    if has_compat_file(&state, "result.m3u") {
         serve_compat_file(
             &state,
             "result.m3u",
@@ -69,8 +64,7 @@ pub async fn serve_txt(State(state): State<AppState>) -> Response {
 
 /// Handles `GET /content`.
 pub async fn serve_content(State(state): State<AppState>) -> Response {
-    let output = &state.registry.settings().output_dir;
-    if output.join("result.m3u").exists() {
+    if has_compat_file(&state, "result.m3u") {
         serve_compat_file(&state, "result.m3u", "text/plain; charset=utf-8", None).await
     } else {
         serve_compat_file(&state, "result.txt", "text/plain; charset=utf-8", None).await
@@ -79,9 +73,8 @@ pub async fn serve_content(State(state): State<AppState>) -> Response {
 
 /// Serves `<family>/result.m3u` when present, otherwise `<family>/result.txt`.
 async fn serve_family_result_root(state: &AppState, family: &str) -> Response {
-    let output_dir = &state.registry.settings().output_dir;
     let m3u = format!("{family}/result.m3u");
-    if output_dir.join(&m3u).is_file() {
+    if has_compat_file(state, &m3u) {
         serve_compat_file(
             state,
             &m3u,
@@ -97,9 +90,8 @@ async fn serve_family_result_root(state: &AppState, family: &str) -> Response {
 
 /// Serves `<family>/hls.m3u` when present, otherwise `<family>/hls.txt`.
 async fn serve_family_hls_root(state: &AppState, family: &str) -> Response {
-    let output_dir = &state.registry.settings().output_dir;
     let m3u = format!("{family}/hls.m3u");
-    if output_dir.join(&m3u).is_file() {
+    if has_compat_file(state, &m3u) {
         serve_compat_file(
             state,
             &m3u,
@@ -199,13 +191,7 @@ pub async fn serve_hls_ipv6_txt(State(state): State<AppState>) -> Response {
 
 /// Handles `GET /hls`, preferring `hls.m3u` and falling back to `hls.txt`.
 pub async fn serve_hls_root(State(state): State<AppState>) -> Response {
-    if state
-        .registry
-        .settings()
-        .output_dir
-        .join("hls.m3u")
-        .exists()
-    {
+    if has_compat_file(&state, "hls.m3u") {
         serve_compat_file(
             &state,
             "hls.m3u",
@@ -225,6 +211,28 @@ pub async fn serve_hls_m3u(State(state): State<AppState>) -> Response {
         "hls.m3u",
         "application/vnd.apple.mpegurl; charset=utf-8",
         Some("hls.m3u"),
+    )
+    .await
+}
+
+/// Handles `GET /data/candidate-pool.v1.json` from the committed generation.
+pub async fn serve_candidate_pool(State(state): State<AppState>) -> Response {
+    serve_compat_file(
+        &state,
+        "data/candidate-pool.v1.json",
+        "application/json",
+        Some("candidate-pool.v1.json"),
+    )
+    .await
+}
+
+/// Handles `GET /data/candidate-metadata.json` from the committed generation.
+pub async fn serve_candidate_metadata(State(state): State<AppState>) -> Response {
+    serve_compat_file(
+        &state,
+        "data/candidate-metadata.json",
+        "application/json",
+        Some("candidate-metadata.json"),
     )
     .await
 }
@@ -460,7 +468,11 @@ pub async fn serve_hls_file(
         if let Some(entry) = state.registry.segment(segment_stem) {
             return serve_segment(&state, entry, &headers, &method).await;
         }
-        if let Some(handle) = state.registry.resolve(segment_stem) {
+        if let Some(resolved) = state.registry.resolve_detailed(segment_stem) {
+            if resolved.rejected {
+                return ambiguous_legacy_response(&resolved);
+            }
+            let handle = resolved.handle;
             handle.touch();
             if let Some(entry) = state.registry.latest_published_segment(&handle) {
                 return serve_segment(&state, entry, &headers, &method).await;
@@ -504,13 +516,17 @@ pub async fn serve_hls_nested_file(
             "nested segment paths must end in .ts with a numeric sequence",
         );
     };
-    let Some(handle) = state.registry.resolve(&channel_key) else {
+    let Some(resolved) = state.registry.resolve_detailed(&channel_key) else {
         return json_error(
             StatusCode::NOT_FOUND,
             "channel_not_found",
             "unknown channel",
         );
     };
+    if resolved.rejected {
+        return ambiguous_legacy_response(&resolved);
+    }
+    let handle = resolved.handle;
     handle.touch();
     let Some(entry) = state
         .registry
@@ -533,13 +549,26 @@ async fn reload_catalog_if_needed(state: &AppState) {
 }
 
 async fn serve_channel_playlist(state: &AppState, identifier: &str, method: &Method) -> Response {
-    let Some(handle) = state.registry.resolve(identifier) else {
+    let Some(resolved) = state.registry.resolve_detailed(identifier) else {
         return json_error(
             StatusCode::NOT_FOUND,
             "channel_not_found",
-            "unknown legacy result id or channel key",
+            "unknown legacy result id, channel key or canonical channel id",
         );
     };
+    if resolved.rejected {
+        return ambiguous_legacy_response(&resolved);
+    }
+    let response = serve_resolved_playlist(state, &resolved, method).await;
+    annotate_ambiguity(response, &resolved)
+}
+
+async fn serve_resolved_playlist(
+    state: &AppState,
+    resolved: &ResolvedChannel,
+    method: &Method,
+) -> Response {
+    let handle = resolved.handle.clone();
     handle.touch();
 
     // Fast path: a servable playlist already exists (Playing, or the shared
@@ -606,6 +635,54 @@ async fn serve_channel_playlist(state: &AppState, identifier: &str, method: &Met
             )
         }
     }
+}
+
+/// Explicit non-misrouting response for an ambiguous legacy identifier when
+/// `ambiguous_legacy_policy=reject` is configured.
+fn ambiguous_legacy_response(resolved: &ResolvedChannel) -> Response {
+    let canonical_paths: Vec<String> = resolved
+        .affected_channel_ids
+        .iter()
+        .map(|channel_id| format!("/hls/{channel_id}.m3u8"))
+        .collect();
+    let mut response = json_error_with(
+        StatusCode::GONE,
+        "ambiguous_legacy_id",
+        "this legacy identifier maps to more than one channel; use a canonical channel URL",
+        json!({
+            "ambiguous": true,
+            "policy": "reject",
+            "channel_key": resolved.channel_key.as_str(),
+            "canonical_channel_id": resolved.canonical_channel_id,
+            "affected_channel_ids": resolved.affected_channel_ids,
+            "canonical_paths": canonical_paths,
+            "migration_hint": "replace /hls/<legacy_id>.m3u8 with the canonical /hls/<channel_id>.m3u8 listed in hls.m3u",
+        }),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Adds ambiguity/identity metadata headers for `ambiguous_legacy_policy=first`
+/// resolutions without changing the playlist body.
+fn annotate_ambiguity(mut response: Response, resolved: &ResolvedChannel) -> Response {
+    if resolved.ambiguous {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-iptv-ambiguous"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    if let Some(canonical) = &resolved.canonical_channel_id
+        && let Ok(value) = HeaderValue::from_str(canonical)
+    {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-iptv-canonical-channel-id"),
+            value,
+        );
+    }
+    response
 }
 
 fn playlist_response(state: &AppState, body: &str, method: &Method) -> Response {
@@ -881,28 +958,42 @@ fn parse_range(value: &str, total_length: u64) -> Option<ByteRange> {
     Some(ByteRange { start, end })
 }
 
+/// Returns true when `filename` exists in the committed generation (or, only
+/// without a generation pointer, as a legacy top-level mirror file).
+fn has_compat_file(state: &AppState, filename: &str) -> bool {
+    state.registry.has_compat_artifact(filename)
+}
+
 async fn serve_compat_file(
     state: &AppState,
     filename: &str,
     content_type: &'static str,
     disposition_filename: Option<&'static str>,
 ) -> Response {
-    let path = state.registry.settings().output_dir.join(filename);
-    if !path.is_file() {
-        return json_error_with(
-            StatusCode::NOT_FOUND,
-            "file_not_found",
-            "output file is not available yet",
-            json!({ "file": filename }),
-        );
-    }
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "file_read_failed",
-                format!("cannot read {filename}: {error}"),
+    let bytes = match state.registry.read_compat_artifact(filename) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return json_error_with(
+                StatusCode::NOT_FOUND,
+                "file_not_found",
+                "output file is not available yet",
+                json!({ "file": filename }),
+            );
+        }
+        Err(CompatArtifactError::NotInGeneration) => {
+            return json_error_with(
+                StatusCode::NOT_FOUND,
+                "file_not_found",
+                "the committed generation does not contain this output file",
+                json!({ "file": filename }),
+            );
+        }
+        Err(CompatArtifactError::Failed(message)) => {
+            return service_unavailable(
+                state,
+                "generation_unavailable",
+                redact_text(&message),
+                json!({ "file": filename }),
             );
         }
     };
@@ -974,8 +1065,13 @@ fn build_runtime_json(state: &AppState) -> Value {
     let mut starting_streams = Map::new();
     let mut recent_switches = Vec::new();
 
+    let catalog = state.registry.catalog();
     for snapshot in snapshots {
         let key = snapshot.key.clone();
+        let canonical_channel_id = crate::domain::channel::ChannelKey::from_trusted(key.clone());
+        let canonical_channel_id = catalog
+            .channel_id_for_key(&canonical_channel_id)
+            .map(ToOwned::to_owned);
         for event in &snapshot.recent_switches {
             if let Ok(mut value) = serde_json::to_value(event) {
                 if let Some(object) = value.as_object_mut() {
@@ -996,6 +1092,12 @@ fn build_runtime_json(state: &AppState) -> Value {
             }
             if let Some(value) = object.get("idle_timeout_seconds").cloned() {
                 object.insert("idle_timeout".to_string(), value);
+            }
+            if let Some(channel_id) = &canonical_channel_id {
+                object.insert(
+                    "canonical_channel_id".to_string(),
+                    Value::String(channel_id.clone()),
+                );
             }
         }
         channels.insert(key.clone(), value.clone());
@@ -1025,7 +1127,55 @@ fn build_runtime_json(state: &AppState) -> Value {
     let active_count = active_streams.len();
     let starting_count = starting_streams.len();
     let max_streams = state.registry.settings().max_streams;
-    json!({
+    let ambiguous_legacy_ids: Vec<Value> = catalog
+        .ambiguous_legacy_entries()
+        .into_iter()
+        .map(|(legacy_id, owners)| {
+            let selected = owners
+                .first()
+                .and_then(|key| catalog.channel_id_for_key(key));
+            let affected_channel_ids: Vec<String> = owners
+                .iter()
+                .map(|key| {
+                    catalog
+                        .channel_id_for_key(key)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| key.as_str().to_string())
+                })
+                .collect();
+            let rejected =
+                catalog.ambiguous_legacy_policy() == crate::identity::AmbiguousLegacyPolicy::Reject;
+            json!({
+                "legacy_id": legacy_id,
+                "channel_keys": owners.iter().map(|key| key.as_str()).collect::<Vec<_>>(),
+                "canonical_channel_id": selected,
+                "selected_channel_key": owners.first().map(|key| key.as_str()),
+                "affected_channel_ids": affected_channel_ids,
+                "ambiguous": true,
+                "rejected": rejected,
+            })
+        })
+        .collect();
+    let catalog_json = json!({
+        "ambiguous_legacy_policy": catalog.ambiguous_legacy_policy().to_string(),
+        "ambiguous_legacy_ids": ambiguous_legacy_ids,
+        "secret_missing": catalog.secret_missing(),
+        "loaded_generation": catalog.loaded_generation(),
+        "channels": catalog
+            .channels()
+            .iter()
+            .map(|channel| {
+                json!({
+                    "channel_key": channel.key.as_str(),
+                    "canonical_channel_id": catalog.channel_id_for_key(&channel.key),
+                    "name": channel.name,
+                    "category": channel.category,
+                    "candidates": channel.candidates.len(),
+                })
+            })
+            .collect::<Vec<_>>(),
+    });
+    let value = json!({
         "sampled_at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         "service": "iptv-rs",
         "version": state.version,
@@ -1045,7 +1195,218 @@ fn build_runtime_json(state: &AppState) -> Value {
         "channels": channels,
         "recent_switches": recent_switches,
         "scheduler": state.scheduler.snapshot(),
-    })
+        "catalog": catalog_json,
+    });
+    // Defense in depth: URLs and header values must never leave the process
+    // through the runtime API, regardless of how a snapshot was assembled.
+    redact_json(&value)
+}
+
+/// Handles `GET /api/generation` (loopback only): metadata about the
+/// committed generation that `output/current.json` points at.
+pub async fn api_generation(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_loopback_request(peer, &headers) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "loopback_only",
+            "runtime API is restricted to loopback clients",
+        );
+    }
+    match state.registry.current_generation() {
+        Ok(Some(loaded)) => {
+            let manifest = &loaded.manifest;
+            Json(json!({
+                "mode": "generation",
+                "run_id": manifest.run_id,
+                "sequence": manifest.sequence,
+                "manifest_checksum": manifest.checksum,
+                "generated_at": manifest.generated_at,
+                "created_at": manifest.created_at,
+                "channels": manifest.channels,
+                "candidates": manifest.candidates,
+                "selected_candidates": manifest.selected_candidates,
+                "fallback_from": loaded.fallback_from,
+                "secret_store": {
+                    "schema": manifest.secret_store.schema,
+                    "revision": manifest.secret_store.revision,
+                    "checksum": manifest.secret_store.checksum,
+                },
+                "catalog": state.registry.catalog().loaded_generation(),
+                "secret_missing": state.registry.catalog().secret_missing().len(),
+            }))
+            .into_response()
+        }
+        Ok(None) => Json(json!({
+            "mode": "legacy_mirror",
+            "run_id": Value::Null,
+            "catalog": state.registry.catalog().loaded_generation(),
+        }))
+        .into_response(),
+        Err(error) => service_unavailable(
+            &state,
+            "generation_unavailable",
+            redact_text(&format!("committed generation is unavailable: {error:#}")),
+            json!({}),
+        ),
+    }
+}
+
+/// Handles `GET /api/candidates` (loopback only): the redacted candidate pool
+/// with canonical channel ids and ambiguity metadata.
+pub async fn api_candidates(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_loopback_request(peer, &headers) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "loopback_only",
+            "runtime API is restricted to loopback clients",
+        );
+    }
+    let catalog = state.registry.catalog();
+    let public_base = state
+        .registry
+        .settings()
+        .public_url
+        .clone()
+        .unwrap_or_else(|| LEGACY_PUBLIC_ORIGIN.to_string());
+    let public_base = public_base.trim_end_matches('/').to_string();
+    let mut channels: Vec<Value> = Vec::new();
+    if let Some(pool) = catalog.full_pool() {
+        for pool_channel in &pool.channels {
+            let channel_key = if pool_channel.channel_key.trim().is_empty() {
+                crate::domain::channel::ChannelKey::from_names(
+                    &pool_channel.category,
+                    &pool_channel.name,
+                )
+            } else {
+                crate::domain::channel::ChannelKey::from_trusted(pool_channel.channel_key.clone())
+            };
+            let canonical = pool_channel.channel_id.clone().or_else(|| {
+                catalog
+                    .channel_id_for_key(&channel_key)
+                    .map(ToOwned::to_owned)
+            });
+            let ambiguous = catalog
+                .ambiguous_legacy_entries()
+                .into_iter()
+                .filter(|(_, owners)| owners.contains(&channel_key))
+                .map(|(legacy_id, _)| legacy_id)
+                .collect::<Vec<_>>();
+            let candidates: Vec<Value> = pool_channel
+                .candidates
+                .iter()
+                .map(|record| {
+                    json!({
+                        "candidate_id": record.candidate_id,
+                        "legacy_id": record.legacy_id,
+                        "public_url": record.public_url,
+                        "legacy_url": record.legacy_url,
+                        "url_display": record.url_display,
+                        "url_hash": record.url_hash,
+                        "secret_ref": record.secret_ref,
+                        "origin": record.origin,
+                        "literal_family": record.literal_family,
+                        "transport_families": record.transport_families,
+                        "fingerprint": record.fingerprint,
+                        "header_names": record.header_names,
+                        "selectable": record.selectable,
+                        "filter_reason": record.filter_reason,
+                        "published_rank": record.published_rank,
+                        "status": record.status,
+                        "metadata": record.metadata,
+                        "delay_ms": record.delay_ms,
+                        "speed_mib_s": record.speed_mib_s,
+                        "extra_info": record.extra_info,
+                    })
+                })
+                .collect();
+            channels.push(json!({
+                "channel_key": channel_key.as_str(),
+                "canonical_channel_id": canonical,
+                "name": pool_channel.name,
+                "category": pool_channel.category,
+                "primary": pool_channel.primary,
+                "normalized": pool_channel.normalized,
+                "logo": pool_channel.logo,
+                "ambiguous_legacy_ids": ambiguous,
+                "candidates": candidates,
+            }));
+        }
+    } else {
+        for channel in catalog.channels() {
+            let canonical = catalog
+                .channel_id_for_key(&channel.key)
+                .map(ToOwned::to_owned);
+            let ambiguous = catalog
+                .ambiguous_legacy_entries()
+                .into_iter()
+                .filter(|(_, owners)| owners.contains(&channel.key))
+                .map(|(legacy_id, _)| legacy_id)
+                .collect::<Vec<_>>();
+            let public_url = canonical
+                .as_deref()
+                .map(|channel_id| format!("{public_base}/hls/{channel_id}.m3u8"));
+            let candidates: Vec<Value> = channel
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    json!({
+                        "candidate_id": candidate.id,
+                        "legacy_id": candidate.id,
+                        "public_url": public_url,
+                        "legacy_url": format!("{public_base}/hls/{}.m3u8", candidate.id),
+                        "url_display": display_url(&candidate.url),
+                        "url_hash": url_hash(&candidate.url),
+                        "secret_ref": crate::secrets::SecretStore::secret_ref(&candidate.id),
+                        "origin": candidate.origin,
+                        "metadata": candidate.metadata,
+                    })
+                })
+                .collect();
+            channels.push(json!({
+                "channel_key": channel.key.as_str(),
+                "canonical_channel_id": canonical,
+                "name": channel.name,
+                "category": channel.category,
+                "ambiguous_legacy_ids": ambiguous,
+                "candidates": candidates,
+            }));
+        }
+    }
+    let ambiguous_legacy_ids: Vec<Value> = catalog
+        .ambiguous_legacy_entries()
+        .into_iter()
+        .map(|(legacy_id, owners)| {
+            let selected = owners.first();
+            json!({
+                "legacy_id": legacy_id,
+                "channel_keys": owners.iter().map(|key| key.as_str()).collect::<Vec<_>>(),
+                "canonical_channel_id": selected.and_then(|key| catalog.channel_id_for_key(key)),
+                "selected_channel_key": selected.map(|key| key.as_str()),
+                "affected_channel_ids": owners
+                    .iter()
+                    .map(|key| catalog.channel_id_for_key(key).map(ToOwned::to_owned).unwrap_or_else(|| key.as_str().to_string()))
+                    .collect::<Vec<_>>(),
+                "ambiguous": true,
+                "rejected": catalog.ambiguous_legacy_policy() == crate::identity::AmbiguousLegacyPolicy::Reject,
+            })
+        })
+        .collect();
+    let payload = json!({
+        "generation": catalog.loaded_generation(),
+        "ambiguous_legacy_policy": catalog.ambiguous_legacy_policy().to_string(),
+        "ambiguous_legacy_ids": ambiguous_legacy_ids,
+        "secret_missing": catalog.secret_missing(),
+        "channels": channels,
+    });
+    Json(redact_json(&payload)).into_response()
 }
 
 /// Handles `GET /api/health`.

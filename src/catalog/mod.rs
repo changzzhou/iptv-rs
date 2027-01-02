@@ -170,9 +170,12 @@ impl Catalog {
     /// from legacy `result.txt` / `hls.txt`, unless an explicit candidates
     /// JSON was given.
     pub fn load(output_dir: &Path, candidates_file: Option<&Path>) -> Result<Self> {
+        let secret_store_path = std::env::var_os("IPTV_RS_SECRET_STORE_PATH")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
         let options = CatalogLoadOptions {
             ambiguous_legacy_policy: AmbiguousLegacyPolicy::from_env(),
-            secret_store_path: None,
+            secret_store_path,
         };
         Self::load_with_options(output_dir, candidates_file, options)
     }
@@ -236,6 +239,18 @@ impl Catalog {
     /// Returns true when a legacy id is claimed by more than one channel.
     pub fn is_legacy_id_ambiguous(&self, legacy_id: &str) -> bool {
         self.ambiguous_legacy_ids.contains_key(legacy_id)
+    }
+
+    /// Returns all ambiguous legacy identifiers with their claiming channels,
+    /// sorted by identifier for stable API output.
+    pub fn ambiguous_legacy_entries(&self) -> Vec<(String, Vec<ChannelKey>)> {
+        let mut entries: Vec<(String, Vec<ChannelKey>)> = self
+            .ambiguous_legacy_ids
+            .iter()
+            .map(|(legacy_id, owners)| (legacy_id.clone(), owners.clone()))
+            .collect();
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries
     }
 
     /// Returns the policy used for ambiguous legacy identifiers.
@@ -785,7 +800,7 @@ fn parse_hls_txt(path: &Path) -> Result<Vec<HlsGroup>> {
         let name = name.trim();
         let url = url.trim();
         let Some(id) = extract_hls_id(url) else {
-            warn!(file = %path.display(), line = line_number + 1, url = %url, "ignoring HLS URL without /hls/<id>.m3u8");
+            warn!(file = %path.display(), line = line_number + 1, url = %crate::secrets::display_url(url), "ignoring HLS URL without /hls/<id>.m3u8");
             continue;
         };
         let key = (category.clone(), name.to_string());
@@ -942,7 +957,7 @@ fn zip_groups(
                     channel = %group.name,
                     expected_id = %expected_id,
                     computed_id = %computed_id,
-                    url = %playback_url,
+                    url = %crate::secrets::display_url(&playback_url),
                     "skipping candidate whose stable_result_id does not match hls.txt"
                 );
                 continue;
@@ -1040,7 +1055,7 @@ fn load_candidates_json(path: &Path) -> Result<Catalog> {
                         channel = %name,
                         supplied_id = %supplied_id,
                         computed_id = %computed_id,
-                        url = %playback_url,
+                        url = %crate::secrets::display_url(&playback_url),
                         "skipping candidate whose supplied id does not match stable_result_id"
                     );
                     continue;
@@ -1128,27 +1143,50 @@ struct RawChannel {
 #[serde(untagged)]
 enum RawCandidate {
     Url(String),
-    Object {
-        url: String,
-        #[serde(default)]
-        id: Option<String>,
-        #[serde(default)]
-        headers: BTreeMap<String, serde_json::Value>,
-        #[serde(default)]
-        origin: Option<String>,
-        #[serde(default)]
-        video_codec: Option<String>,
-        #[serde(default)]
-        audio_codec: Option<String>,
-        #[serde(default)]
-        resolution: Option<String>,
-        #[serde(default)]
-        width: Option<u32>,
-        #[serde(default)]
-        height: Option<u32>,
-        #[serde(default)]
-        fps: Option<f64>,
-    },
+    Object(Box<RawCandidateObject>),
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCandidateObject {
+    url: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    video_codec: Option<String>,
+    #[serde(default)]
+    audio_codec: Option<String>,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    fps: Option<f64>,
+    #[serde(default)]
+    video_profile: Option<String>,
+    #[serde(default)]
+    video_level: Option<String>,
+    #[serde(default)]
+    pix_fmt: Option<String>,
+    #[serde(default)]
+    bit_depth: Option<u8>,
+    #[serde(default)]
+    b_frames: Option<bool>,
+    #[serde(default)]
+    gop_frames: Option<u32>,
+    #[serde(default)]
+    video_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    audio_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    audio_sample_rate: Option<u32>,
+    #[serde(default)]
+    audio_channels: Option<u8>,
 }
 
 impl RawCandidate {
@@ -1169,18 +1207,29 @@ impl RawCandidate {
                 SourceOrigin::Candidates,
                 SourceMetadata::default(),
             ),
-            Self::Object {
-                url,
-                id,
-                headers,
-                origin,
-                video_codec,
-                audio_codec,
-                resolution,
-                width,
-                height,
-                fps,
-            } => {
+            Self::Object(object) => {
+                let RawCandidateObject {
+                    url,
+                    id,
+                    headers,
+                    origin,
+                    video_codec,
+                    audio_codec,
+                    resolution,
+                    width,
+                    height,
+                    fps,
+                    video_profile,
+                    video_level,
+                    pix_fmt,
+                    bit_depth,
+                    b_frames,
+                    gop_frames,
+                    video_bitrate_kbps,
+                    audio_bitrate_kbps,
+                    audio_sample_rate,
+                    audio_channels,
+                } = *object;
                 let headers = headers
                     .into_iter()
                     .filter_map(|(key, value)| match value {
@@ -1206,6 +1255,16 @@ impl RawCandidate {
                     width: width.or(parsed_width),
                     height: height.or(parsed_height),
                     fps,
+                    video_profile,
+                    video_level,
+                    pix_fmt,
+                    bit_depth,
+                    b_frames,
+                    gop_frames,
+                    video_bitrate_kbps,
+                    audio_bitrate_kbps,
+                    audio_sample_rate,
+                    audio_channels,
                 };
                 (url, id, headers, origin, metadata)
             }

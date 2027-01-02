@@ -1,17 +1,18 @@
 //! Channel registry: maps legacy result ids to one actor per channel and owns
 //! the shared producer budget, segment index and catalog reload state.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use crate::catalog::Catalog;
 use crate::config::Settings;
 use crate::domain::channel::{ChannelDefinition, ChannelKey};
+use crate::generation::{self, LoadedGeneration};
 use crate::hls::channel_actor::{ChannelHandle, ChannelSnapshot, spawn_channel_actor};
 use crate::hls::producer::{NormalizePipeline, ProducerConfig, detect_normalize_pipeline};
 use crate::hls::segment_store::{SegmentEntry, SegmentStore, segment_name};
@@ -38,12 +39,26 @@ struct RuntimeCatalog {
     catalog: Arc<Catalog>,
     channels: HashMap<ChannelKey, Arc<ChannelHandle>>,
     channel_order: Vec<ChannelKey>,
-    /// Handles whose actor definition no longer matches the catalog because
-    /// the channel was active during reload. They are rebuilt once idle so a
-    /// playing stream is never torn down by a catalog swap.
-    stale: HashSet<ChannelKey>,
     /// Handles kept alive after their channel was removed while playing.
     retained: Vec<RetainedActor>,
+}
+
+/// Cache for the generation pointer target so compatibility routes do not
+/// re-verify every generation file on each request.
+#[derive(Default)]
+struct GenerationCache {
+    initialized: bool,
+    pointer_bytes: Option<Vec<u8>>,
+    loaded: Option<Arc<LoadedGeneration>>,
+}
+
+/// Error returned while resolving a compatibility artifact for a request.
+#[derive(Debug)]
+pub enum CompatArtifactError {
+    /// The pointer points at a generation that does not contain this file.
+    NotInGeneration,
+    /// The committed generation is invalid, unreadable or cannot expand secrets.
+    Failed(String),
 }
 
 struct RegistryInner {
@@ -55,6 +70,7 @@ struct RegistryInner {
     budget: Arc<Semaphore>,
     reload_lock: tokio::sync::Mutex<()>,
     last_reload_marker: Mutex<Option<String>>,
+    generation_cache: Mutex<GenerationCache>,
     profile_name: &'static str,
     encoder_name: &'static str,
 }
@@ -105,6 +121,7 @@ impl Registry {
             budget,
             reload_lock: tokio::sync::Mutex::new(()),
             last_reload_marker: Mutex::new(last_marker),
+            generation_cache: Mutex::new(GenerationCache::default()),
             profile_name,
             encoder_name,
         };
@@ -179,11 +196,10 @@ impl Registry {
                 });
             }
         }
-        if let Some(retained) = runtime
-            .retained
-            .iter()
-            .find(|retained| retained.identifiers.iter().any(|id| id == identifier))
-        {
+        if let Some(retained) = runtime.retained.iter().find(|retained| {
+            retained.identifiers.iter().any(|id| id == identifier)
+                && retained_handle_is_reachable(&retained.handle)
+        }) {
             return Some(ResolvedChannel {
                 handle: retained.handle.clone(),
                 channel_key: retained.key.clone(),
@@ -270,6 +286,126 @@ impl Registry {
         &self.inner.runtime_dir
     }
 
+    /// Returns the committed generation that `output/current.json` currently
+    /// points to, verifying its manifest/checksums (cached per pointer
+    /// content). Returns `Ok(None)` when no pointer exists (legacy mirror
+    /// deployments).
+    pub fn current_generation(&self) -> Result<Option<Arc<LoadedGeneration>>> {
+        let pointer_path = generation::pointer_path(&self.inner.settings.output_dir);
+        let pointer_bytes = match std::fs::read(&pointer_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to read generation pointer {}",
+                        pointer_path.display()
+                    )
+                });
+            }
+        };
+        {
+            let cache = self
+                .inner
+                .generation_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.initialized && cache.pointer_bytes == pointer_bytes {
+                return Ok(cache.loaded.clone());
+            }
+        }
+        let loaded = if pointer_bytes.is_some() {
+            generation::try_load_current(&self.inner.settings.output_dir)?.map(Arc::new)
+        } else {
+            None
+        };
+        {
+            let mut cache = self
+                .inner
+                .generation_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.initialized = true;
+            cache.pointer_bytes = pointer_bytes;
+            cache.loaded = loaded.clone();
+        }
+        Ok(loaded)
+    }
+
+    /// Returns true when `relative` is available as a compatibility artifact.
+    ///
+    /// With a committed generation only the files listed in its manifest are
+    /// considered authoritative; without a pointer (legacy fixtures) the
+    /// top-level mirror file is checked.
+    pub fn has_compat_artifact(&self, relative: &str) -> bool {
+        let relative = relative.trim_start_matches('/');
+        match self.current_generation() {
+            Ok(Some(loaded)) => loaded
+                .manifest
+                .mirror
+                .iter()
+                .any(|spec| spec.path == relative),
+            Ok(None) => self.inner.settings.output_dir.join(relative).is_file(),
+            Err(_) => false,
+        }
+    }
+
+    /// Reads a compatibility artifact from the committed generation (expanding
+    /// `{{secret:...}}` placeholders in memory when the manifest marks the
+    /// file as secret-bearing) or, only when no generation pointer exists,
+    /// from the legacy top-level mirror.
+    pub fn read_compat_artifact(
+        &self,
+        relative: &str,
+    ) -> Result<Option<Vec<u8>>, CompatArtifactError> {
+        let relative = relative.trim_start_matches('/');
+        let loaded = match self.current_generation() {
+            Ok(loaded) => loaded,
+            Err(error) => return Err(CompatArtifactError::Failed(format!("{error:#}"))),
+        };
+        let Some(loaded) = loaded else {
+            let path = self.inner.settings.output_dir.join(relative);
+            return match std::fs::read(&path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(CompatArtifactError::Failed(format!(
+                    "cannot read {relative}: {error}"
+                ))),
+            };
+        };
+        let Some(spec) = loaded
+            .manifest
+            .mirror
+            .iter()
+            .find(|spec| spec.path == relative)
+        else {
+            return Err(CompatArtifactError::NotInGeneration);
+        };
+        let path = loaded.dir.join(relative);
+        let bytes = std::fs::read(&path).map_err(|error| {
+            CompatArtifactError::Failed(format!(
+                "generation {} is missing {relative}: {error}",
+                loaded.manifest.run_id
+            ))
+        })?;
+        if !spec.expand_secrets {
+            return Ok(Some(bytes));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| CompatArtifactError::Failed(format!("{relative} is not valid UTF-8")))?;
+        let secret_override = self.inner.settings.secret_store_path.as_deref();
+        let secrets = generation::load_secrets_for_generation_with_override(
+            &self.inner.settings.output_dir,
+            &loaded,
+            secret_override,
+        )
+        .map_err(|error| CompatArtifactError::Failed(format!("{error:#}")))?;
+        let expanded = secrets.expand_placeholders(&text).map_err(|error| {
+            CompatArtifactError::Failed(format!("failed to expand {relative}: {error:#}"))
+        })?;
+        Ok(Some(expanded.into_bytes()))
+    }
+
     /// Returns the active output profile name (`copy` or `normalize`).
     pub fn profile_name(&self) -> &'static str {
         self.inner.profile_name
@@ -351,14 +487,15 @@ impl Registry {
     }
 
     async fn swap_catalog(&self) -> Result<bool> {
-        let catalog = Catalog::load(
+        let catalog = Catalog::load_with_options(
             &self.inner.settings.output_dir,
             self.inner.settings.candidates_file.as_deref(),
+            self.inner.settings.catalog_load_options(),
         )?;
 
         // Snapshot the old runtime without holding the write lock across
-        // awaits while spawning replacement actors.
-        let previous = {
+        // awaits while updating or spawning actors.
+        let (old_catalog, old_channels, old_retained) = {
             let runtime = self
                 .inner
                 .runtime
@@ -378,81 +515,56 @@ impl Registry {
                         )
                     })
                     .collect::<Vec<_>>(),
-                runtime.stale.clone(),
             )
         };
-        let (old_catalog, old_channels, old_retained, old_stale) = previous;
 
         let mut channels: HashMap<ChannelKey, Arc<ChannelHandle>> =
             HashMap::with_capacity(catalog.channels().len());
         let mut channel_order: Vec<ChannelKey> = Vec::with_capacity(catalog.channels().len());
-        let mut stale: HashSet<ChannelKey> = HashSet::new();
         let mut retained: Vec<RetainedActor> = Vec::new();
         let mut to_shutdown: Vec<Arc<ChannelHandle>> = Vec::new();
+        let mut hot_updated = 0usize;
+        let mut spawned = 0usize;
 
         for channel in catalog.channels() {
             let key = channel.key.clone();
             channel_order.push(key.clone());
-            if let Some(existing) = old_channels.get(&key) {
-                let unchanged = old_catalog
-                    .channel(&key)
-                    .is_some_and(|old| same_channel_definition(old, channel))
-                    && !old_stale.contains(&key);
-                let active = existing.snapshot().state.is_capacity_user();
-                if unchanged || active {
-                    if !unchanged {
-                        stale.insert(key.clone());
-                        warn!(
-                            channel = %channel.name,
-                            key = %key,
-                            "channel definition changed while active; keeping playing actor until idle"
-                        );
-                    }
-                    channels.insert(key, existing.clone());
-                } else {
-                    let handle = spawn_channel_actor(
-                        channel.clone(),
-                        self.inner.settings.clone(),
-                        self.inner.producer_config.clone(),
-                        self.inner.budget.clone(),
-                        self.inner.segments.clone(),
-                    )
-                    .await?;
+            let existing_in_catalog = old_channels.get(&key).cloned();
+            let existing = existing_in_catalog.clone().or_else(|| {
+                old_retained
+                    .iter()
+                    .find(|(retained_key, _, _)| retained_key == &key)
+                    .map(|(_, _, handle)| handle.clone())
+            });
+            if let Some(handle) = existing {
+                let unchanged = existing_in_catalog.is_some()
+                    && old_catalog
+                        .channel(&key)
+                        .is_some_and(|old| same_channel_definition(old, channel));
+                if unchanged {
                     channels.insert(key, handle);
-                    to_shutdown.push(existing.clone());
+                    continue;
                 }
-            } else if let Some((_, identifiers, handle)) = old_retained
-                .iter()
-                .find(|(retained_key, _, _)| retained_key == &key)
-            {
-                let active = handle.snapshot().state.is_capacity_user();
-                if active {
-                    channels.insert(key.clone(), handle.clone());
-                    stale.insert(key);
-                } else {
-                    let replacement = spawn_channel_actor(
-                        channel.clone(),
-                        self.inner.settings.clone(),
-                        self.inner.producer_config.clone(),
-                        self.inner.budget.clone(),
-                        self.inner.segments.clone(),
-                    )
-                    .await?;
-                    channels.insert(key, replacement);
-                    to_shutdown.push(handle.clone());
+                // Hot update: apply the new candidate pool in place without
+                // cancelling a running producer or resetting sequence/grace
+                // state. Only spawn a fresh actor if the old one has stopped.
+                if handle.update_channel(channel.clone()).await {
+                    hot_updated += 1;
+                    channels.insert(key, handle);
+                    continue;
                 }
-                let _ = identifiers;
-            } else {
-                let handle = spawn_channel_actor(
-                    channel.clone(),
-                    self.inner.settings.clone(),
-                    self.inner.producer_config.clone(),
-                    self.inner.budget.clone(),
-                    self.inner.segments.clone(),
-                )
-                .await?;
-                channels.insert(key, handle);
+                to_shutdown.push(handle);
             }
+            let handle = spawn_channel_actor(
+                channel.clone(),
+                self.inner.settings.clone(),
+                self.inner.producer_config.clone(),
+                self.inner.budget.clone(),
+                self.inner.segments.clone(),
+            )
+            .await?;
+            spawned += 1;
+            channels.insert(key, handle);
         }
 
         // Channels removed from the catalog: keep playing actors reachable
@@ -461,7 +573,7 @@ impl Registry {
             if channels.contains_key(key) {
                 continue;
             }
-            if handle.snapshot().state.is_capacity_user() {
+            if retained_handle_is_reachable(handle) {
                 retained.push(RetainedActor {
                     key: key.clone(),
                     identifiers: retained_identifiers(&old_catalog, key),
@@ -475,7 +587,7 @@ impl Registry {
             if channels.contains_key(key) || retained.iter().any(|entry| &entry.key == key) {
                 continue;
             }
-            if handle.snapshot().state.is_capacity_user() {
+            if retained_handle_is_reachable(handle) {
                 retained.push(RetainedActor {
                     key: key.clone(),
                     identifiers: identifiers.clone(),
@@ -490,7 +602,6 @@ impl Registry {
             catalog: Arc::new(catalog),
             channels,
             channel_order,
-            stale,
             retained,
         };
         let old = {
@@ -505,15 +616,10 @@ impl Registry {
         let changed = old.catalog.channels().len() != current.channels().len()
             || old
                 .catalog
-                .legacy_ids()
-                .into_iter()
-                .map(|(_, id)| id)
-                .collect::<Vec<_>>()
-                != current
-                    .legacy_ids()
-                    .into_iter()
-                    .map(|(_, id)| id)
-                    .collect::<Vec<_>>();
+                .channels()
+                .iter()
+                .zip(current.channels())
+                .any(|(left, right)| !same_channel_definition(left, right));
         for handle in to_shutdown {
             tokio::spawn(async move {
                 handle.shutdown().await;
@@ -523,6 +629,8 @@ impl Registry {
             channels = current.channels().len(),
             candidates = current.candidate_count(),
             retained = old.retained.len(),
+            hot_updated,
+            spawned,
             changed,
             "channel catalog reloaded"
         );
@@ -589,9 +697,16 @@ async fn build_runtime(
         catalog,
         channels,
         channel_order,
-        stale: HashSet::new(),
         retained: Vec::new(),
     })
+}
+
+/// True while a retained (removed-from-catalog) actor may still serve an
+/// in-flight viewer: either it owns a producer slot or it still exposes the
+/// grace playlist. Once it is idle it should no longer be routed.
+fn retained_handle_is_reachable(handle: &ChannelHandle) -> bool {
+    let snapshot = handle.snapshot();
+    snapshot.state.is_capacity_user() || snapshot.playlist_body.is_some()
 }
 
 fn same_channel_definition(left: &ChannelDefinition, right: &ChannelDefinition) -> bool {

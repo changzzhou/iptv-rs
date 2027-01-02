@@ -22,7 +22,7 @@ use crate::config::{Settings, TranscodeMode};
 use crate::domain::source::CandidateSource;
 use crate::hls::error::{ErrorClass, classify_ffmpeg_line};
 use crate::hls::output_profile::{OutputFingerprint, VideoStrategy, resolve_session_strategy};
-use crate::hls::redact::redact_text;
+use crate::secrets::redact_text;
 
 /// Video encoder selected for normalize/transcode output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1172,6 +1172,7 @@ mod tests {
             width: Some(width),
             height: Some(height),
             fps: Some(fps),
+            ..SourceMetadata::default()
         }
     }
 

@@ -839,10 +839,10 @@ async fn registry_reuses_unchanged_actors_and_resolves_canonical_and_legacy_ids(
         "channel id must survive a candidate change"
     );
     registry.reload_now().await.expect("reload changed");
-    let replaced_handle = registry.channel(&key).expect("replaced handle");
+    let replaced_handle = registry.channel(&key).expect("updated handle");
     assert!(
-        !Arc::ptr_eq(&handle, &replaced_handle),
-        "idle actor with changed candidates is rebuilt"
+        Arc::ptr_eq(&handle, &replaced_handle),
+        "Gate A hot update applies the new pool in place without rebuilding the actor"
     );
     assert!(registry.resolve(&stable_result_id_for(url_a2)).is_some());
     // Old candidate id is kept as an alias by the identity registry.
