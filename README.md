@@ -81,6 +81,24 @@ cargo run --release -- serve --output-dir /path/to/output \
 - 秘密边界：原始上游 URL 与 headers 只保存在受限 secret store（`candidate-secrets.v1.json`，0600，建议只读挂载给 serve），不进入 generation、`candidate-pool.v1.json`、`candidate-metadata.json`、identity registry、日志、`/api/runtime`、`/api/candidates`、错误消息或 `recent_switches`。`ActiveSourceSnapshot` 只暴露 `url_display`（去 userinfo/query/fragment）与 `url_hash`（`sha256:`），兼容字段 `url` 也始终是脱敏展示值。顶层 legacy `result.txt`/`result.m3u` 作为 IPTV 产品输出由 update 在镜像阶段从 generation 占位符展开，可含必要的原始 URL；新服务的 `/m3u` 等路由从 generation 读取并在内存中展开占位符，不把顶层镜像当权威。
 - 候选元数据：`CandidateRecord`/`SourceMetadata` 可选携带 `video_profile`、`video_level`、`pix_fmt`、`bit_depth`、`b_frames`、`gop_frames`、`video_bitrate_kbps`、`audio_bitrate_kbps`、`audio_sample_rate`、`audio_channels`（update 在 ffprobe/HLS `CODECS`/`BANDWIDTH` 可得时填充）；缺失时 `auto` 保守走 normalize，运行时首片 TS 校验仍是最终权威。
 
+## 部署（28001 并行验证 / 28000 生产）
+
+- **28000 生产暂不动**：`deploy/compose.28000.yml` 中的生产 service 仍使用现有 **`iptv-rs:m8`** 镜像；本次 Gate A 集成**不重建、不覆盖 `iptv-rs:m8`、不切换 28000 生产**。是否/何时上生产由 owner 在 28001 验证通过后另行决定。
+- **28001 验证使用独立镜像 tag**：在 NAS 源码目录执行 `sudo docker build -t iptv-rs:gate-a /vol2/1000/docker/iptv-rs-src`；`deploy/compose.28001.yml` 的 serve（`iptv-rs-m5`）与 update one-shot（`iptv-rs-m5-update`）都使用 `iptv-rs:gate-a`，不会覆盖生产使用的 `m8` tag。
+- **网络**：`deploy/compose.28001.yml` 的两个 service 都加入外部 **`iptv-v6`** 网络（顶层 `networks.iptv-v6.external: true`），避免落到 `enableIPv6=false` 的默认网络；部署前确认 `docker network inspect iptv-v6` 存在。
+- **NAS 28001 目录布局**：
+  - `/vol2/1000/docker/iptv-rs/output` → `/output`：`current.json`、`generations/<run_id>/` 与顶层兼容镜像（旧消费者使用）。
+  - `/vol2/1000/docker/iptv-rs/runtime` → `/runtime`：HLS 临时分片与序列状态（**不放密钥**）。
+  - `/vol2/1000/docker/iptv-rs/secrets` → `/run/secrets/iptv-rs`：受限 `candidate-secrets.v1.json`（0600）；serve 只读 `:ro`，update one-shot 可写。
+- **update one-shot 预跑**（先写 generation + `candidate-secrets.v1.json`，再启动 serve）：
+  ```bash
+  # 预跑一次 update（写入 output/generations 与 secrets/candidate-secrets.v1.json）
+  sudo docker compose -f deploy/compose.28001.yml run --rm iptv-rs-m5-update
+  # 启动 28001 验证实例（serve 只读挂载 secrets）
+  sudo docker compose -f deploy/compose.28001.yml up -d
+  ```
+- 完整构建、验证、定时 update（cron/systemd）、`rollback` / `repair-mirrors` 与 28000 切换/回滚步骤见 `deploy/README.md`。
+
 ## M3 更新流水线
 
 ```bash

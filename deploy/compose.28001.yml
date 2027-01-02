@@ -1,9 +1,11 @@
-# M5 / Gate A 并行验证实例（28001）。不会触碰 28000 生产 iptv-api。
-# 用法：先按 deploy/README.md 跑一次 update 写入 secrets 与 output，再 up -d。
+# Gate A 并行验证实例（28001）。不会触碰 28000 生产（生产仍使用 iptv-rs:m8）。
+# 验证镜像使用独立 tag iptv-rs:gate-a，避免覆盖生产 tag；两个 service 都接入外部 iptv-v6 网络。
+# NAS 侧目录布局：/vol2/1000/docker/iptv-rs/{output,runtime,secrets}。
+# 用法：先按 deploy/README.md 预跑一次 update 写入 secrets 与 output，再 up -d。
 # Gate A：serve 只读挂载受限 secret store；update 通过独立 one-shot 服务写入。
 services:
   iptv-rs-m5:
-    image: iptv-rs:m5
+    image: iptv-rs:gate-a
     container_name: iptv-rs-m5
     restart: "no"
     ports:
@@ -48,10 +50,13 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
+    networks:
+      - iptv-v6
 
   # One-shot update：`docker compose -f deploy/compose.28001.yml run --rm iptv-rs-m5-update`
+  # 可写 secrets 挂载（IPTV_RS_RUNTIME_DIR 指向共享 secret 目录），并写 output/generations。
   iptv-rs-m5-update:
-    image: iptv-rs:m5
+    image: iptv-rs:gate-a
     container_name: iptv-rs-m5-update
     restart: "no"
     profiles:
@@ -72,3 +77,9 @@ services:
       - /output
       - --mode
       - full
+    networks:
+      - iptv-v6
+
+networks:
+  iptv-v6:
+    external: true
