@@ -246,6 +246,41 @@ impl RunningApp {
     }
 }
 
+async fn wait_for_playlist_200(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> reqwest::Response {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let response = client
+            .get(url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect("playlist request must complete");
+        let status = response.status();
+        if status.as_u16() == StatusCode::OK.as_u16() {
+            return response;
+        }
+        assert_eq!(
+            status.as_u16(),
+            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            "playlist request returned unexpected status {status}"
+        );
+        assert!(
+            response.headers().contains_key("retry-after"),
+            "503 playlist response must carry Retry-After"
+        );
+        let _ = response.bytes().await;
+        assert!(
+            Instant::now() < deadline,
+            "playlist never became ready within {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn generate_source_segments(directory: &Path, video_codec: &str) -> Vec<PathBuf> {
     let pattern = directory.join("src-%03d.ts");
     let mut command = std::process::Command::new(FFMPEG);
@@ -526,17 +561,25 @@ async fn e2e_copy_holdback_range_failover_static_and_idle() {
     let app = RunningApp::start(settings, catalog).await;
     let client = reqwest::Client::new();
 
-    let primary_response = client
-        .get(format!("{}/hls/{primary_id}.m3u8", app.base_url))
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .expect("primary playlist request");
+    let primary_response = wait_for_playlist_200(
+        &client,
+        &format!("{}/hls/{primary_id}.m3u8", app.base_url),
+        Duration::from_secs(20),
+    )
+    .await;
     assert_eq!(primary_response.status().as_u16(), StatusCode::OK.as_u16());
     assert_eq!(
         primary_response
             .headers()
             .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-cache, max-age=0, must-revalidate")
+    );
+    assert!(primary_response.headers().contains_key("content-length"));
+    assert_eq!(
+        primary_response
+            .headers()
+            .get("pragma")
             .and_then(|value| value.to_str().ok()),
         Some("no-cache")
     );
@@ -547,17 +590,33 @@ async fn e2e_copy_holdback_range_failover_static_and_idle() {
     assert!(first_playlist.segments.len() >= 2);
     let (_, initial_last_sequence) = playlist_sequence_range(&first_playlist);
 
-    let alt_response = client
-        .get(format!("{}/hls/{backup_id}.m3u8", app.base_url))
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .expect("alternate id playlist request");
+    let alt_response = wait_for_playlist_200(
+        &client,
+        &format!("{}/hls/{backup_id}.m3u8", app.base_url),
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(alt_response.status().as_u16(), StatusCode::OK.as_u16());
     let alt_playlist = parse_media_playlist(&alt_response.bytes().await.expect("alt bytes"));
     assert!(alt_playlist.media_sequence >= first_playlist.media_sequence);
 
-    let runtime_before = runtime_json(&client, &app.base_url).await;
+    // Gate A starts with startup hold-back 0 and only raises the steady
+    // hold-back (2 target segments) after Playing, so allow the next segment
+    // to enter the steady hold-back buffer before checking occupancy.
+    let mut runtime_before = runtime_json(&client, &app.base_url).await;
+    let buffer_deadline = Instant::now() + Duration::from_secs(5);
+    while runtime_before["channels"][channel_key.as_str()]["buffer_occupancy_seconds"]
+        .as_f64()
+        .unwrap_or(0.0)
+        <= 0.0
+    {
+        assert!(
+            Instant::now() < buffer_deadline,
+            "steady hold-back never buffered a segment: {runtime_before}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        runtime_before = runtime_json(&client, &app.base_url).await;
+    }
     let channel_before = &runtime_before["channels"][channel_key.as_str()];
     assert_eq!(runtime_before["profile"], "copy");
     assert_eq!(runtime_before["encoder"], "copy");
@@ -605,7 +664,7 @@ async fn e2e_copy_holdback_range_failover_static_and_idle() {
             .headers()
             .get("cache-control")
             .and_then(|value| value.to_str().ok()),
-        Some("no-cache")
+        Some("public, max-age=60, immutable")
     );
     assert!(range_response.headers().contains_key("content-range"));
     let range_bytes = range_response.bytes().await.expect("range body");
@@ -826,12 +885,12 @@ async fn e2e_copy_holdback_range_failover_static_and_idle() {
 
     // A new request must start the channel again.
     primary.resume();
-    let restart_response = client
-        .get(format!("{}/hls/{primary_id}.m3u8", app.base_url))
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .expect("restart playlist request");
+    let restart_response = wait_for_playlist_200(
+        &client,
+        &format!("{}/hls/{primary_id}.m3u8", app.base_url),
+        Duration::from_secs(20),
+    )
+    .await;
     assert_eq!(restart_response.status().as_u16(), StatusCode::OK.as_u16());
     let restart_playlist =
         parse_media_playlist(&restart_response.bytes().await.expect("restart bytes"));
@@ -857,7 +916,7 @@ async fn e2e_auto_mode_copies_uniform_channels_and_normalizes_missing_metadata()
     let (mut copy_channel, copy_ids) = make_channel("自动策略", "参数一致", vec![url_a, url_b]);
     for candidate in &mut copy_channel.candidates {
         candidate.metadata = SourceMetadata {
-            video_codec: Some("avc1.64001f".to_string()),
+            video_codec: Some("avc1.42c00a".to_string()),
             audio_codec: Some("mp4a.40.2".to_string()),
             width: Some(160),
             height: Some(90),
@@ -886,12 +945,12 @@ async fn e2e_auto_mode_copies_uniform_channels_and_normalizes_missing_metadata()
     .await;
     let client = reqwest::Client::new();
 
-    let copy_response = client
-        .get(format!("{}/hls/{}.m3u8", app.base_url, copy_ids[0]))
-        .timeout(Duration::from_secs(25))
-        .send()
-        .await
-        .expect("auto copy playlist request");
+    let copy_response = wait_for_playlist_200(
+        &client,
+        &format!("{}/hls/{}.m3u8", app.base_url, copy_ids[0]),
+        Duration::from_secs(25),
+    )
+    .await;
     assert_eq!(copy_response.status().as_u16(), StatusCode::OK.as_u16());
     let _ = copy_response
         .bytes()
@@ -903,12 +962,12 @@ async fn e2e_auto_mode_copies_uniform_channels_and_normalizes_missing_metadata()
     assert_eq!(copy_snapshot["encoder"], "copy");
     assert!(copy_snapshot["hardware_decode"].is_null());
 
-    let normalize_response = client
-        .get(format!("{}/hls/{}.m3u8", app.base_url, normalize_ids[0]))
-        .timeout(Duration::from_secs(25))
-        .send()
-        .await
-        .expect("fallback normalize playlist request");
+    let normalize_response = wait_for_playlist_200(
+        &client,
+        &format!("{}/hls/{}.m3u8", app.base_url, normalize_ids[0]),
+        Duration::from_secs(25),
+    )
+    .await;
     assert_eq!(
         normalize_response.status().as_u16(),
         StatusCode::OK.as_u16()
@@ -956,12 +1015,12 @@ async fn e2e_normalize_transcodes_mpeg2_to_h264_aac_stereo() {
     let app = RunningApp::start(settings, Catalog::from_channels(vec![channel])).await;
     let client = reqwest::Client::new();
 
-    let response = client
-        .get(format!("{}/hls/{}.m3u8", app.base_url, ids[0]))
-        .timeout(Duration::from_secs(25))
-        .send()
-        .await
-        .expect("normalize playlist request");
+    let response = wait_for_playlist_200(
+        &client,
+        &format!("{}/hls/{}.m3u8", app.base_url, ids[0]),
+        Duration::from_secs(25),
+    )
+    .await;
     assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
     let playlist = parse_media_playlist(&response.bytes().await.expect("playlist bytes"));
     let segment = playlist.segments.last().expect("published segment");
@@ -1036,11 +1095,7 @@ async fn e2e_three_concurrent_streams_keep_http_nonblocking_and_limit_capacity()
         let client = client.clone();
         let url = format!("{}/hls/{id}.m3u8", app.base_url);
         tasks.push(tokio::spawn(async move {
-            client
-                .get(url)
-                .timeout(Duration::from_secs(25))
-                .send()
-                .await
+            wait_for_playlist_200(&client, &url, Duration::from_secs(25)).await
         }));
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1077,12 +1132,19 @@ async fn e2e_three_concurrent_streams_keep_http_nonblocking_and_limit_capacity()
         .send()
         .await
         .expect("fourth stream request");
-    assert_eq!(fourth.status().as_u16(), StatusCode::CONFLICT.as_u16());
+    assert_eq!(
+        fourth.status().as_u16(),
+        StatusCode::SERVICE_UNAVAILABLE.as_u16()
+    );
+    assert!(
+        fourth.headers().contains_key("retry-after"),
+        "capacity 503 must carry Retry-After"
+    );
     let fourth_json: Value = fourth.json().await.expect("capacity JSON");
     assert_eq!(fourth_json["error_code"], "capacity_reached");
 
     for task in tasks {
-        let response = task.await.expect("request task").expect("request result");
+        let response = task.await.expect("request task");
         assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
         let _ = response.bytes().await.expect("playlist bytes");
     }

@@ -1516,7 +1516,6 @@ impl ChannelActor {
         if self.state == ChannelState::Starting {
             self.state = ChannelState::Buffering;
         }
-        self.last_access = now;
         self.refresh_playlist(now).await;
         self.publish_snapshot();
     }
@@ -1791,7 +1790,12 @@ impl ChannelActor {
             && !class.is_local()
             && class.is_retryable()
             && self.session_visible
-            && !matches!(reason, SwitchReason::FirstSegmentTimeout)
+            // Same-source fast retry is for transient upstream errors reported
+            // by the producer/probe. Health-watchdog hard decisions (first
+            // segment, stall, overdue buffer, consecutive errors) prefer a
+            // source switch instead of reconnecting to a possibly frozen
+            // playlist.
+            && matches!(reason, SwitchReason::SourceError | SwitchReason::ProbeFailed)
             && self.same_source_retries_used < self.settings.same_source_retries as u32
             && self.recovery_started_at.is_some_and(|started| {
                 now.saturating_duration_since(started).as_secs_f64()

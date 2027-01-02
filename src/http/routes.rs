@@ -11,7 +11,7 @@ use axum::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
     RANGE,
 };
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{SecondsFormat, Utc};
 use serde::Deserialize;
@@ -22,6 +22,7 @@ use tokio_util::io::ReaderStream;
 use crate::app::AppState;
 use crate::domain::channel::ChannelState;
 use crate::hls::channel_actor::{EnsureError, PlaylistWaitError};
+use crate::hls::redact::redact_text;
 use crate::hls::segment_store::{SegmentEntry, segment_name};
 use crate::http::auth::is_loopback_request;
 use crate::http::errors::{json_error, json_error_with};
@@ -449,20 +450,22 @@ pub async fn serve_hls_file(
     State(state): State<AppState>,
     Path(name): Path<String>,
     headers: HeaderMap,
+    method: Method,
 ) -> Response {
     reload_catalog_if_needed(&state).await;
     if let Some(identifier) = name.strip_suffix(".m3u8") {
-        return serve_channel_playlist(&state, identifier).await;
+        return serve_channel_playlist(&state, identifier, &method).await;
     }
     if let Some(segment_stem) = name.strip_suffix(".ts") {
         if let Some(entry) = state.registry.segment(segment_stem) {
-            return serve_segment(&state, entry, &headers).await;
+            return serve_segment(&state, entry, &headers, &method).await;
         }
         if let Some(handle) = state.registry.resolve(segment_stem) {
             handle.touch();
             if let Some(entry) = state.registry.latest_published_segment(&handle) {
-                return serve_segment(&state, entry, &headers).await;
+                return serve_segment(&state, entry, &headers, &method).await;
             }
+            handle.record_segment_request(404, false);
             return json_error(
                 StatusCode::NOT_FOUND,
                 "segment_not_ready",
@@ -488,6 +491,7 @@ pub async fn serve_hls_nested_file(
     State(state): State<AppState>,
     Path((channel_key, name)): Path<(String, String)>,
     headers: HeaderMap,
+    method: Method,
 ) -> Response {
     reload_catalog_if_needed(&state).await;
     let Some(sequence) = name
@@ -512,13 +516,14 @@ pub async fn serve_hls_nested_file(
         .registry
         .segment(&segment_name(handle.key(), sequence))
     else {
+        handle.record_segment_request(404, false);
         return json_error(
             StatusCode::NOT_FOUND,
             "segment_not_found",
             "requested segment does not exist",
         );
     };
-    serve_segment(&state, entry, &headers).await
+    serve_segment(&state, entry, &headers, &method).await
 }
 
 async fn reload_catalog_if_needed(state: &AppState) {
@@ -527,7 +532,11 @@ async fn reload_catalog_if_needed(state: &AppState) {
     }
 }
 
-async fn serve_channel_playlist(state: &AppState, identifier: &str) -> Response {
+async fn serve_channel_playlist(
+    state: &AppState,
+    identifier: &str,
+    method: &Method,
+) -> Response {
     let Some(handle) = state.registry.resolve(identifier) else {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -536,71 +545,168 @@ async fn serve_channel_playlist(state: &AppState, identifier: &str) -> Response 
         );
     };
     handle.touch();
-    if let Err(error) = handle.ensure_playing().await {
-        return ensure_error_response(error);
+
+    // Fast path: a servable playlist already exists (Playing, or the shared
+    // channel-level reconnect grace window).
+    let snapshot = handle.snapshot();
+    if let Some(body) = snapshot.playlist_body.clone() {
+        handle.record_playlist_request(200);
+        return playlist_response(state, &body, method);
     }
 
-    let timeout = Duration::from_secs_f64(state.registry.settings().startup_timeout_seconds);
-    match handle.wait_for_playlist(timeout).await {
+    if let Err(error) = handle.ensure_playing().await {
+        let response = ensure_error_response(state, error);
+        handle.record_playlist_request(response.status().as_u16());
+        return response;
+    }
+
+    let wait = Duration::from_secs_f64(
+        state
+            .registry
+            .settings()
+            .playlist_wait_seconds
+            .max(0.0),
+    );
+    match handle.wait_for_playlist(wait).await {
         Ok(snapshot) => {
-            let Some(body) = snapshot.playlist_body.clone() else {
-                return json_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
+            if let Some(body) = snapshot.playlist_body.clone() {
+                handle.record_playlist_request(200);
+                playlist_response(state, &body, method)
+            } else {
+                handle.record_playlist_request(503);
+                service_unavailable(
+                    state,
                     "playlist_not_ready",
                     "playlist is still buffering",
-                );
-            };
-            let mut response = Response::new(Body::from(body));
-            *response.status_mut() = StatusCode::OK;
-            response.headers_mut().insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/vnd.apple.mpegurl"),
-            );
-            response
-                .headers_mut()
-                .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            response
+                    json!({
+                        "channel_state": snapshot.state,
+                        "playlist_wait_seconds": wait.as_secs_f64(),
+                    }),
+                )
+            }
         }
-        Err(PlaylistWaitError::Unavailable(message)) => json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "stream_unavailable",
-            message,
-        ),
-        Err(PlaylistWaitError::Timeout { state, last_error }) => json_error_with(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "startup_timeout",
-            "timed out waiting for the startup hold-back buffer",
-            json!({
-                "channel_state": state,
-                "last_error": last_error,
-                "startup_timeout_seconds": timeout.as_secs_f64(),
-            }),
-        ),
+        Err(PlaylistWaitError::Unavailable(message)) => {
+            handle.record_playlist_request(503);
+            let snapshot = handle.snapshot();
+            service_unavailable(
+                state,
+                "stream_unavailable",
+                redact_text(&message),
+                json!({
+                    "channel_state": snapshot.state,
+                    "last_error_class": snapshot.last_error_class,
+                }),
+            )
+        }
+        Err(PlaylistWaitError::Timeout {
+            state: channel_state,
+            last_error,
+        }) => {
+            handle.record_playlist_request(503);
+            service_unavailable(
+                state,
+                "startup_timeout",
+                "timed out waiting for a publishable playlist",
+                json!({
+                    "channel_state": channel_state,
+                    "last_error": last_error.as_deref().map(redact_text),
+                    "last_error_class": handle.snapshot().last_error_class,
+                    "playlist_wait_seconds": wait.as_secs_f64(),
+                }),
+            )
+        }
     }
 }
 
-fn ensure_error_response(error: EnsureError) -> Response {
+fn playlist_response(state: &AppState, body: &str, method: &Method) -> Response {
+    let settings = state.registry.settings();
+    let length = body.len();
+    let response_body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(body.to_owned())
+    };
+    let mut response = Response::new(response_body);
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.apple.mpegurl; charset=utf-8"),
+    );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_str(&settings.playlist_cache_control)
+            .unwrap_or_else(|_| HeaderValue::from_static("no-cache, max-age=0, must-revalidate")),
+    );
+    headers.insert(
+        HeaderName::from_static("pragma"),
+        HeaderValue::from_static("no-cache"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        headers.insert(CONTENT_LENGTH, value);
+    }
+    response
+}
+
+/// Builds a 503 response with `Retry-After` and `Cache-Control: no-store`.
+fn service_unavailable(
+    state: &AppState,
+    code: &str,
+    message: impl Into<String>,
+    extra: Value,
+) -> Response {
+    let settings = state.registry.settings();
+    let mut response = json_error_with(
+        StatusCode::SERVICE_UNAVAILABLE,
+        code,
+        redact_text(&message.into()),
+        extra,
+    );
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&settings.retry_after_seconds.to_string()) {
+        headers.insert(HeaderName::from_static("retry-after"), value);
+    }
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn ensure_error_response(state: &AppState, error: EnsureError) -> Response {
     match error {
-        EnsureError::NoCandidates => json_error(
-            StatusCode::NOT_FOUND,
+        EnsureError::NoCandidates => service_unavailable(
+            state,
             "no_candidates",
             "no source candidates are configured for this channel",
+            json!({}),
         ),
-        EnsureError::CapacityReached { max_streams, used } => json_error_with(
-            StatusCode::CONFLICT,
-            "capacity_reached",
-            "maximum number of active streams has been reached",
-            json!({
+        EnsureError::CapacityReached { max_streams, used } => {
+            let settings = state.registry.settings();
+            let extra = json!({
                 "max_streams": max_streams,
                 "active_count": used,
                 "available_slots": max_streams.saturating_sub(used),
-            }),
-        ),
-        EnsureError::Unavailable(message) => json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "stream_unavailable",
-            message,
-        ),
+            });
+            if settings.capacity_returns_503 {
+                service_unavailable(
+                    state,
+                    "capacity_reached",
+                    "maximum number of active streams has been reached",
+                    extra,
+                )
+            } else {
+                json_error_with(
+                    StatusCode::CONFLICT,
+                    "capacity_reached",
+                    "maximum number of active streams has been reached",
+                    extra,
+                )
+            }
+        }
+        EnsureError::Unavailable(message) => {
+            service_unavailable(state, "stream_unavailable", message, json!({}))
+        }
     }
 }
 
@@ -608,14 +714,23 @@ async fn serve_segment(
     state: &AppState,
     entry: SegmentEntry,
     request_headers: &HeaderMap,
+    method: &Method,
 ) -> Response {
-    if let Some(handle) = state.registry.channel(&entry.channel_key) {
+    let handle = state.registry.channel(&entry.channel_key);
+    if let Some(handle) = &handle {
         handle.touch();
     }
+    let is_range = request_headers.contains_key(RANGE);
+    let record = |status: u16| {
+        if let Some(handle) = &handle {
+            handle.record_segment_request(status, is_range);
+        }
+    };
 
     let metadata = match tokio::fs::metadata(&entry.path).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            record(404);
             return json_error(
                 StatusCode::NOT_FOUND,
                 "segment_not_found",
@@ -623,6 +738,7 @@ async fn serve_segment(
             );
         }
         Err(error) => {
+            record(500);
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "segment_read_failed",
@@ -636,11 +752,15 @@ async fn serve_segment(
         None => None,
         Some(value) => {
             let Some(value) = value.to_str().ok() else {
+                record(416);
                 return range_not_satisfiable(total_length);
             };
             match parse_range(value, total_length) {
                 Some(range) => Some(range),
-                None => return range_not_satisfiable(total_length),
+                None => {
+                    record(416);
+                    return range_not_satisfiable(total_length);
+                }
             }
         }
     };
@@ -659,6 +779,7 @@ async fn serve_segment(
     let mut file = match tokio::fs::File::open(&entry.path).await {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            record(404);
             return json_error(
                 StatusCode::NOT_FOUND,
                 "segment_not_found",
@@ -666,6 +787,7 @@ async fn serve_segment(
             );
         }
         Err(error) => {
+            record(500);
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "segment_read_failed",
@@ -674,23 +796,35 @@ async fn serve_segment(
         }
     };
     if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+        record(500);
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "segment_read_failed",
             "cannot seek segment",
         );
     }
-    let limited = file.take(response_length);
-    let body = Body::from_stream(ReaderStream::new(limited));
-    let mut response = Response::new(body);
-    *response.status_mut() = if partial {
+
+    let status = if partial {
         StatusCode::PARTIAL_CONTENT
     } else {
         StatusCode::OK
     };
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        let limited = file.take(response_length);
+        Body::from_stream(ReaderStream::new(limited))
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let settings = state.registry.settings();
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_str(&settings.segment_cache_control)
+            .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=60, immutable")),
+    );
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Ok(value) = HeaderValue::from_str(&response_length.to_string()) {
         headers.insert(CONTENT_LENGTH, value);
@@ -701,6 +835,7 @@ async fn serve_segment(
             headers.insert(CONTENT_RANGE, value);
         }
     }
+    record(status.as_u16());
     response
 }
 
