@@ -127,6 +127,9 @@ impl UpdateCandidate {
 #[derive(Debug, Clone)]
 pub struct ChannelPlan {
     pub key: crate::domain::channel::ChannelKey,
+    /// Opaque canonical channel id assigned by the identity registry. `None`
+    /// while a new/ambiguous channel awaits owner confirmation.
+    pub channel_id: Option<String>,
     pub category: String,
     pub name: String,
     pub primary: String,

@@ -4,22 +4,95 @@ pub mod probe;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::compat::ids::stable_result_id;
 use crate::domain::channel::{ChannelDefinition, ChannelKey};
-use crate::domain::source::{CandidateSource, SourceMetadata, SourceOrigin};
+use crate::domain::source::{CandidatePool, CandidateSource, SourceMetadata, SourceOrigin};
+use crate::identity::AmbiguousLegacyPolicy;
 
-/// Ordered, indexed channel catalog loaded once at startup.
+/// How an identifier resolved to a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentifierKind {
+    /// Opaque immutable channel id (`/hls/<channel_id>.m3u8`).
+    CanonicalChannelId,
+    /// Legacy `stable_result_id` candidate id.
+    LegacyCandidateId,
+    /// Legacy `stable_channel_id(category, name)` channel key.
+    LegacyChannelKey,
+    /// Channel name/alias recorded by the identity registry.
+    Alias,
+}
+
+/// Resolution of one canonical or legacy identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IdentifierResolution {
+    pub channel_key: ChannelKey,
+    pub canonical_channel_id: Option<String>,
+    pub matched_via: IdentifierKind,
+    /// True when a legacy identifier maps to more than one channel.
+    pub ambiguous: bool,
+    /// True when the ambiguity policy is `reject` (callers must not route).
+    pub rejected: bool,
+    /// All canonical channel ids affected by an ambiguous legacy id.
+    pub affected_channel_ids: Vec<String>,
+}
+
+/// A candidate whose restricted secret is absent. The candidate is never
+/// exposed to the runtime as a `CandidateSource`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MissingSecretCandidate {
+    pub channel_key: String,
+    pub channel_id: Option<String>,
+    pub candidate_id: String,
+    pub secret_ref: String,
+    pub url_display: String,
+    pub url_hash: String,
+    pub published_rank: Option<usize>,
+    pub reason: String,
+}
+
+/// Public metadata about the generation a catalog was loaded from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LoadedGenerationInfo {
+    pub run_id: String,
+    pub sequence: u64,
+    pub manifest_checksum: String,
+    /// Failed pointer target when a previous committed generation was loaded.
+    pub fallback_from: Option<String>,
+}
+
+/// Options for [`Catalog::load_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct CatalogLoadOptions {
+    pub ambiguous_legacy_policy: AmbiguousLegacyPolicy,
+    /// Explicit path to the restricted secret store (defaults to the
+    /// generation's `path_hint` / runtime directory).
+    pub secret_store_path: Option<PathBuf>,
+}
+
+/// Ordered, indexed channel catalog loaded from a committed generation (or,
+/// for legacy fixtures, from `result.txt` / `hls.txt`).
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     channels: Vec<ChannelDefinition>,
     by_key: HashMap<ChannelKey, usize>,
     by_legacy_id: HashMap<String, ChannelKey>,
+    ambiguous_legacy_ids: HashMap<String, Vec<ChannelKey>>,
+    by_channel_id: HashMap<String, ChannelKey>,
+    channel_id_by_key: HashMap<ChannelKey, String>,
+    /// Legacy keys / names recorded in the identity registry mapped to the
+    /// current channel key.
+    alias_keys: HashMap<String, Vec<ChannelKey>>,
+    full_pool: Option<CandidatePool>,
+    secret_missing: Vec<MissingSecretCandidate>,
+    loaded_generation: Option<LoadedGenerationInfo>,
+    ambiguous_policy: AmbiguousLegacyPolicy,
 }
 
 impl Catalog {
@@ -28,6 +101,7 @@ impl Catalog {
         let mut merged: Vec<ChannelDefinition> = Vec::new();
         let mut by_key: HashMap<ChannelKey, usize> = HashMap::new();
         let mut by_legacy_id: HashMap<String, ChannelKey> = HashMap::new();
+        let mut ambiguous_legacy_ids: HashMap<String, Vec<ChannelKey>> = HashMap::new();
 
         for channel in channels {
             let target = if let Some(index) = by_key.get(&channel.key).copied() {
@@ -44,16 +118,26 @@ impl Catalog {
                 index
             };
             for candidate in channel.candidates {
-                if let Some(previous) = by_legacy_id.get(&candidate.id) {
-                    if previous != &channel.key {
+                match by_legacy_id.get(&candidate.id) {
+                    Some(previous) if previous != &channel.key => {
+                        let owners = ambiguous_legacy_ids
+                            .entry(candidate.id.clone())
+                            .or_default();
+                        if !owners.contains(previous) {
+                            owners.push(previous.clone());
+                        }
+                        if !owners.contains(&channel.key) {
+                            owners.push(channel.key.clone());
+                        }
                         warn!(
                             legacy_id = %candidate.id,
                             existing_channel = %previous,
                             new_channel = %channel.key,
-                            "legacy id already maps to another channel; keeping the first mapping"
+                            "legacy id already maps to another channel; keeping the first mapping and marking ambiguous"
                         );
                         continue;
                     }
+                    _ => {}
                 }
                 let duplicate = merged[target]
                     .candidates
@@ -71,46 +155,49 @@ impl Catalog {
             channels: merged,
             by_key,
             by_legacy_id,
+            ambiguous_legacy_ids,
+            by_channel_id: HashMap::new(),
+            channel_id_by_key: HashMap::new(),
+            alias_keys: HashMap::new(),
+            full_pool: None,
+            secret_missing: Vec::new(),
+            loaded_generation: None,
+            ambiguous_policy: AmbiguousLegacyPolicy::default(),
         }
     }
 
-    /// Loads from legacy files unless an explicit candidates JSON was given.
+    /// Loads from the committed generation pointer when present, otherwise
+    /// from legacy `result.txt` / `hls.txt`, unless an explicit candidates
+    /// JSON was given.
     pub fn load(output_dir: &Path, candidates_file: Option<&Path>) -> Result<Self> {
+        let options = CatalogLoadOptions {
+            ambiguous_legacy_policy: AmbiguousLegacyPolicy::from_env(),
+            secret_store_path: None,
+        };
+        Self::load_with_options(output_dir, candidates_file, options)
+    }
+
+    /// Loads a catalog with explicit options (ambiguity policy and secret
+    /// store override).
+    pub fn load_with_options(
+        output_dir: &Path,
+        candidates_file: Option<&Path>,
+        options: CatalogLoadOptions,
+    ) -> Result<Self> {
         if let Some(path) = candidates_file {
-            return load_candidates_json(path);
+            let catalog = load_candidates_json(path)?;
+            return Ok(catalog.with_policy(options.ambiguous_legacy_policy));
         }
 
-        let result_path = output_dir.join("result.txt");
-        let hls_path = output_dir.join("hls.txt");
-        let result_groups = if result_path.exists() {
-            parse_result_txt(&result_path)?
-        } else {
-            warn!(path = %result_path.display(), "result.txt not found; catalog starts empty");
-            Vec::new()
-        };
-        let hls_groups = if hls_path.exists() {
-            parse_hls_txt(&hls_path)?
-        } else if !result_groups.is_empty() {
-            warn!(path = %hls_path.display(), "hls.txt not found; no legacy HLS ids can be loaded");
-            Vec::new()
-        } else {
-            Vec::new()
-        };
-        let m3u_path = output_dir.join("result.m3u");
-        let result_headers = if m3u_path.exists() {
-            parse_result_m3u_headers(&m3u_path)?
-        } else {
-            HashMap::new()
-        };
-        let metadata =
-            load_candidate_metadata(&output_dir.join("data").join("candidate-metadata.json"));
-
-        Ok(zip_groups(
-            result_groups,
-            hls_groups,
-            &result_headers,
-            &metadata,
-        ))
+        match crate::generation::try_load_current(output_dir)? {
+            Some(loaded) => load_catalog_from_generation(output_dir, loaded, options),
+            None => {
+                let mut catalog = load_legacy_catalog(output_dir)?;
+                catalog.ambiguous_policy = options.ambiguous_legacy_policy;
+                attach_identity_registry(&mut catalog, output_dir);
+                Ok(catalog)
+            }
+        }
     }
 
     /// Returns all loaded channels in output order.
@@ -118,14 +205,156 @@ impl Catalog {
         &self.channels
     }
 
-    /// Looks up a channel by its stable key.
+    /// Looks up a channel by its legacy stable key.
     pub fn channel(&self, key: &ChannelKey) -> Option<&ChannelDefinition> {
         self.by_key.get(key).map(|index| &self.channels[*index])
     }
 
-    /// Resolves a legacy source id to its owning channel key.
+    /// Resolves a legacy source id to its owning channel key (first mapping).
     pub fn channel_key_for_legacy_id(&self, legacy_id: &str) -> Option<&ChannelKey> {
         self.by_legacy_id.get(legacy_id)
+    }
+
+    /// Resolves an opaque canonical channel id to its current channel key.
+    pub fn channel_key_for_channel_id(&self, channel_id: &str) -> Option<&ChannelKey> {
+        self.by_channel_id.get(channel_id)
+    }
+
+    /// Returns the canonical channel id for a channel key.
+    pub fn channel_id_for_key(&self, key: &ChannelKey) -> Option<&str> {
+        self.channel_id_by_key.get(key).map(String::as_str)
+    }
+
+    /// Returns all channel keys claiming a legacy id when it is ambiguous.
+    pub fn ambiguous_legacy_owners(&self, legacy_id: &str) -> &[ChannelKey] {
+        self.ambiguous_legacy_ids
+            .get(legacy_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Returns true when a legacy id is claimed by more than one channel.
+    pub fn is_legacy_id_ambiguous(&self, legacy_id: &str) -> bool {
+        self.ambiguous_legacy_ids.contains_key(legacy_id)
+    }
+
+    /// Returns the policy used for ambiguous legacy identifiers.
+    pub fn ambiguous_legacy_policy(&self) -> AmbiguousLegacyPolicy {
+        self.ambiguous_policy
+    }
+
+    /// Replaces the ambiguity policy.
+    pub fn set_ambiguous_legacy_policy(&mut self, policy: AmbiguousLegacyPolicy) {
+        self.ambiguous_policy = policy;
+    }
+
+    /// Returns the full candidate pool loaded from a generation, if any.
+    pub fn full_pool(&self) -> Option<&CandidatePool> {
+        self.full_pool.as_ref()
+    }
+
+    /// Returns candidates whose secret was missing at load time.
+    pub fn secret_missing(&self) -> &[MissingSecretCandidate] {
+        &self.secret_missing
+    }
+
+    /// Returns metadata about the committed generation that was loaded.
+    pub fn loaded_generation(&self) -> Option<&LoadedGenerationInfo> {
+        self.loaded_generation.as_ref()
+    }
+
+    /// Resolves a canonical channel id, a legacy candidate id, a legacy
+    /// channel key or a recorded alias.
+    ///
+    /// Ambiguous legacy ids follow [`AmbiguousLegacyPolicy`]: `first` returns
+    /// the first mapping flagged `ambiguous = true` with the canonical channel
+    /// id and all affected channels; `reject` returns `rejected = true` so
+    /// callers can return 404/410 instead of guessing.
+    pub fn resolve_channel(&self, identifier: &str) -> Option<IdentifierResolution> {
+        let identifier = identifier.trim();
+        if identifier.is_empty() {
+            return None;
+        }
+        if let Some(key) = self.by_channel_id.get(identifier) {
+            return self.direct_resolution(key, IdentifierKind::CanonicalChannelId);
+        }
+        if let Some(owners) = self.ambiguous_legacy_ids.get(identifier) {
+            return self.resolve_owner_list(owners, IdentifierKind::LegacyCandidateId, true);
+        }
+        if let Some(key) = self.by_legacy_id.get(identifier) {
+            return self.direct_resolution(key, IdentifierKind::LegacyCandidateId);
+        }
+        if let Some(owners) = self.alias_keys.get(identifier) {
+            return self.resolve_owner_list(
+                owners,
+                IdentifierKind::LegacyChannelKey,
+                owners.len() > 1,
+            );
+        }
+        let direct_key = ChannelKey::from_trusted(identifier);
+        if self.by_key.contains_key(&direct_key) {
+            return self.direct_resolution(&direct_key, IdentifierKind::LegacyChannelKey);
+        }
+        None
+    }
+
+    fn direct_resolution(
+        &self,
+        key: &ChannelKey,
+        matched_via: IdentifierKind,
+    ) -> Option<IdentifierResolution> {
+        if !self.by_key.contains_key(key) {
+            return None;
+        }
+        let canonical_channel_id = self.channel_id_by_key.get(key).cloned();
+        Some(IdentifierResolution {
+            channel_key: key.clone(),
+            canonical_channel_id: canonical_channel_id.clone(),
+            matched_via,
+            ambiguous: false,
+            rejected: false,
+            affected_channel_ids: canonical_channel_id.into_iter().collect(),
+        })
+    }
+
+    fn resolve_owner_list(
+        &self,
+        owners: &[ChannelKey],
+        matched_via: IdentifierKind,
+        ambiguous: bool,
+    ) -> Option<IdentifierResolution> {
+        let mut effective: Vec<ChannelKey> = Vec::new();
+        for owner in owners {
+            if self.by_key.contains_key(owner) && !effective.contains(owner) {
+                effective.push(owner.clone());
+            }
+        }
+        let first = effective.first().cloned()?;
+        let ambiguous = ambiguous && effective.len() > 1;
+        let rejected = ambiguous && self.ambiguous_policy == AmbiguousLegacyPolicy::Reject;
+        let canonical_channel_id = self.channel_id_by_key.get(&first).cloned();
+        let affected_channel_ids = effective
+            .iter()
+            .map(|key| {
+                self.channel_id_by_key
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| key.as_str().to_string())
+            })
+            .collect();
+        Some(IdentifierResolution {
+            channel_key: first,
+            canonical_channel_id,
+            matched_via,
+            ambiguous,
+            rejected,
+            affected_channel_ids,
+        })
+    }
+
+    fn with_policy(mut self, policy: AmbiguousLegacyPolicy) -> Self {
+        self.ambiguous_policy = policy;
+        self
     }
 
     /// Returns the total number of valid candidates.
@@ -150,6 +379,311 @@ impl Catalog {
             }
         }
         result
+    }
+}
+
+fn load_legacy_catalog(output_dir: &Path) -> Result<Catalog> {
+    let result_path = output_dir.join("result.txt");
+    let hls_path = output_dir.join("hls.txt");
+    let result_groups = if result_path.exists() {
+        parse_result_txt(&result_path)?
+    } else {
+        warn!(path = %result_path.display(), "result.txt not found; catalog starts empty");
+        Vec::new()
+    };
+    let hls_groups = if hls_path.exists() {
+        parse_hls_txt(&hls_path)?
+    } else if !result_groups.is_empty() {
+        warn!(path = %hls_path.display(), "hls.txt not found; no legacy HLS ids can be loaded");
+        Vec::new()
+    } else {
+        Vec::new()
+    };
+    let m3u_path = output_dir.join("result.m3u");
+    let result_headers = if m3u_path.exists() {
+        parse_result_m3u_headers(&m3u_path)?
+    } else {
+        HashMap::new()
+    };
+    let metadata =
+        load_candidate_metadata(&output_dir.join("data").join("candidate-metadata.json"));
+
+    Ok(zip_groups(
+        result_groups,
+        hls_groups,
+        &result_headers,
+        &metadata,
+    ))
+}
+
+fn load_catalog_from_generation(
+    output_dir: &Path,
+    loaded: crate::generation::LoadedGeneration,
+    options: CatalogLoadOptions,
+) -> Result<Catalog> {
+    use crate::secrets::SecretStore;
+
+    let manifest = &loaded.manifest;
+    let pool_path = manifest
+        .artifacts
+        .candidate_pool
+        .as_deref()
+        .unwrap_or("data/candidate-pool.v1.json");
+    let pool_bytes = crate::generation::read_required_generation_file(&loaded.dir, pool_path)
+        .with_context(|| format!("failed to read candidate pool {pool_path}"))?;
+    let pool: CandidatePool = serde_json::from_slice(&pool_bytes)
+        .with_context(|| format!("invalid candidate pool {pool_path}"))?;
+    if pool.schema != crate::domain::source::CANDIDATE_POOL_SCHEMA {
+        bail!(
+            "candidate pool schema {:?} is not {:?}",
+            pool.schema,
+            crate::domain::source::CANDIDATE_POOL_SCHEMA
+        );
+    }
+    if pool.run_id != manifest.run_id {
+        bail!(
+            "candidate pool run_id {:?} does not match generation {:?}",
+            pool.run_id,
+            manifest.run_id
+        );
+    }
+
+    let secret_path = options.secret_store_path.clone().unwrap_or_else(|| {
+        crate::generation::resolve_secret_store_path(
+            output_dir,
+            Some(&manifest.secret_store.path_hint),
+        )
+    });
+    let (secrets, secret_error) = SecretStore::load_lossy(&secret_path);
+    if let Some(error) = &secret_error {
+        warn!(
+            path = %secret_path.display(),
+            error = %error,
+            "candidate secret store is unavailable; candidates will be marked secret_missing"
+        );
+    }
+
+    let mut channels: Vec<ChannelDefinition> = Vec::with_capacity(pool.channels.len());
+    let mut secret_missing: Vec<MissingSecretCandidate> = Vec::new();
+    for pool_channel in &pool.channels {
+        let key = if pool_channel.channel_key.trim().is_empty() {
+            ChannelKey::from_names(&pool_channel.category, &pool_channel.name)
+        } else {
+            ChannelKey::from_trusted(pool_channel.channel_key.clone())
+        };
+        let mut indexed: Vec<(usize, &crate::domain::source::CandidateRecord)> =
+            pool_channel.candidates.iter().enumerate().collect();
+        indexed.sort_by_key(|(index, candidate)| {
+            (candidate.published_rank.unwrap_or(usize::MAX), *index)
+        });
+        let mut candidates = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for (_, record) in indexed {
+            let secret = secrets.get(&record.secret_ref);
+            if secret.is_none() {
+                secret_missing.push(MissingSecretCandidate {
+                    channel_key: key.as_str().to_string(),
+                    channel_id: pool_channel.channel_id.clone(),
+                    candidate_id: record.candidate_id.clone(),
+                    secret_ref: record.secret_ref.clone(),
+                    url_display: record.url_display.clone(),
+                    url_hash: record.url_hash.clone(),
+                    published_rank: record.published_rank,
+                    reason: "secret_missing".to_string(),
+                });
+                warn!(
+                    candidate_id = %record.candidate_id,
+                    channel_id = ?pool_channel.channel_id,
+                    secret_ref = %record.secret_ref,
+                    url_display = %record.url_display,
+                    "candidate secret is missing; marking candidate unavailable"
+                );
+            }
+            if record.published_rank.is_none() {
+                continue;
+            }
+            let Some(secret) = secret else {
+                continue;
+            };
+            if !seen_ids.insert(record.candidate_id.clone()) {
+                continue;
+            }
+            candidates.push(CandidateSource {
+                id: record.candidate_id.clone(),
+                url: secret.url.clone(),
+                headers: secret.headers.clone(),
+                origin: record.origin,
+                metadata: record.metadata.clone(),
+            });
+        }
+        channels.push(ChannelDefinition {
+            key,
+            name: pool_channel.name.clone(),
+            category: pool_channel.category.clone(),
+            candidates,
+        });
+    }
+
+    let mut catalog = Catalog::from_channels(channels);
+    catalog.full_pool = Some(pool);
+    catalog.secret_missing = secret_missing;
+    catalog.ambiguous_policy = options.ambiguous_legacy_policy;
+    catalog.loaded_generation = Some(LoadedGenerationInfo {
+        run_id: manifest.run_id.clone(),
+        sequence: manifest.sequence,
+        manifest_checksum: manifest.checksum.clone(),
+        fallback_from: loaded.fallback_from.clone(),
+    });
+    if let Some(pool) = catalog.full_pool.clone() {
+        for pool_channel in &pool.channels {
+            let key = if pool_channel.channel_key.trim().is_empty() {
+                ChannelKey::from_names(&pool_channel.category, &pool_channel.name)
+            } else {
+                ChannelKey::from_trusted(pool_channel.channel_key.clone())
+            };
+            if !catalog.by_key.contains_key(&key) {
+                continue;
+            }
+            if let Some(channel_id) = &pool_channel.channel_id {
+                catalog
+                    .by_channel_id
+                    .entry(channel_id.clone())
+                    .or_insert_with(|| key.clone());
+                catalog
+                    .channel_id_by_key
+                    .entry(key.clone())
+                    .or_insert_with(|| channel_id.clone());
+            }
+            for record in &pool_channel.candidates {
+                register_legacy_alias(
+                    &mut catalog.by_legacy_id,
+                    &mut catalog.ambiguous_legacy_ids,
+                    &record.candidate_id,
+                    &key,
+                );
+            }
+        }
+    }
+    attach_identity_registry(&mut catalog, output_dir);
+    Ok(catalog)
+}
+
+fn register_legacy_alias(
+    by_legacy_id: &mut HashMap<String, ChannelKey>,
+    ambiguous_legacy_ids: &mut HashMap<String, Vec<ChannelKey>>,
+    legacy_id: &str,
+    key: &ChannelKey,
+) {
+    match by_legacy_id.get(legacy_id) {
+        Some(previous) if previous != key => {
+            let owners = ambiguous_legacy_ids
+                .entry(legacy_id.to_string())
+                .or_default();
+            if !owners.contains(previous) {
+                owners.push(previous.clone());
+            }
+            if !owners.contains(key) {
+                owners.push(key.clone());
+            }
+        }
+        Some(_) => {}
+        None => {
+            by_legacy_id.insert(legacy_id.to_string(), key.clone());
+        }
+    }
+}
+
+fn attach_identity_registry(catalog: &mut Catalog, output_dir: &Path) {
+    let root = crate::identity::IdentityRegistry::default_root(output_dir);
+    if !crate::identity::IdentityRegistry::exists_at(&root) {
+        return;
+    }
+    let registry = match crate::identity::IdentityRegistry::load_at(&root) {
+        Ok(registry) => registry,
+        Err(error) => {
+            warn!(
+                error = %format!("{error:#}"),
+                "identity registry is invalid; canonical channel ids are unavailable"
+            );
+            return;
+        }
+    };
+    let catalog_keys: Vec<ChannelKey> = catalog.channels.iter().map(|c| c.key.clone()).collect();
+    for record in registry.channels() {
+        let mut matched_keys: Vec<ChannelKey> = Vec::new();
+        for key in &catalog_keys {
+            let key_match = record
+                .legacy_channel_keys
+                .iter()
+                .any(|legacy| legacy == key.as_str());
+            let candidate_match = catalog.channel(key).is_some_and(|channel| {
+                channel
+                    .candidates
+                    .iter()
+                    .any(|candidate| record.legacy_candidate_ids.contains(&candidate.id))
+            }) || catalog.full_pool.as_ref().is_some_and(|pool| {
+                pool.channels
+                    .iter()
+                    .filter(|pool_channel| {
+                        if pool_channel.channel_key.trim().is_empty() {
+                            ChannelKey::from_names(&pool_channel.category, &pool_channel.name)
+                                == *key
+                        } else {
+                            ChannelKey::from_trusted(&pool_channel.channel_key) == *key
+                        }
+                    })
+                    .any(|pool_channel| {
+                        pool_channel.candidates.iter().any(|candidate| {
+                            record
+                                .legacy_candidate_ids
+                                .contains(&candidate.candidate_id)
+                        })
+                    })
+            });
+            if key_match || candidate_match {
+                matched_keys.push(key.clone());
+            }
+        }
+        if matched_keys.is_empty() {
+            continue;
+        }
+        for key in &matched_keys {
+            catalog
+                .by_channel_id
+                .entry(record.channel_id.clone())
+                .or_insert_with(|| key.clone());
+            catalog
+                .channel_id_by_key
+                .entry(key.clone())
+                .or_insert_with(|| record.channel_id.clone());
+            for legacy_key in &record.legacy_channel_keys {
+                let owners = catalog.alias_keys.entry(legacy_key.clone()).or_default();
+                if !owners.contains(key) {
+                    owners.push(key.clone());
+                }
+            }
+            for candidate_id in &record.legacy_candidate_ids {
+                register_legacy_alias(
+                    &mut catalog.by_legacy_id,
+                    &mut catalog.ambiguous_legacy_ids,
+                    candidate_id,
+                    key,
+                );
+            }
+            for alias in &record.aliases {
+                let owners = catalog.alias_keys.entry(alias.clone()).or_default();
+                if !owners.contains(key) {
+                    owners.push(key.clone());
+                }
+            }
+            let canonical_alias = crate::identity::normalize_alias(&record.canonical_name);
+            if !canonical_alias.is_empty() {
+                let owners = catalog.alias_keys.entry(canonical_alias).or_default();
+                if !owners.contains(key) {
+                    owners.push(key.clone());
+                }
+            }
+        }
     }
 }
 

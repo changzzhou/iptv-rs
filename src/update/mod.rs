@@ -279,7 +279,7 @@ async fn execute_update(config: &UpdateConfig, run_id: &str) -> Result<UpdateRep
             config,
             run_id,
             &timestamp_display,
-            &template_index.channels,
+            &mut template_index.channels,
             &unmatched,
             &raw_subscriptions,
         )
@@ -374,6 +374,7 @@ fn build_template_index(
         }
         let channel = ChannelPlan {
             key,
+            channel_id: None,
             category: entry.category.clone(),
             name: entry.name.clone(),
             primary: primary.clone(),

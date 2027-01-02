@@ -10,6 +10,7 @@ use clap::ValueEnum;
 
 use crate::config::read_legacy_settings;
 use crate::domain::source::SourceOrigin;
+use crate::identity::AmbiguousLegacyPolicy;
 
 const DEFAULT_PUBLIC_URL: &str = "http://home.lan:28000";
 
@@ -224,6 +225,16 @@ pub struct UpdateConfig {
     pub user_agent: String,
     pub request_timeout: f64,
     pub ffprobe_path: PathBuf,
+    /// Keep legacy `/hls/<legacy_id>.m3u8` URLs in `hls.txt`/`hls.m3u` when
+    /// the legacy id is globally unique. When `false`, one canonical
+    /// `/hls/<channel_id>.m3u8` line per channel is emitted.
+    pub legacy_hls_listing: bool,
+    /// Resolution policy for ambiguous legacy identifiers.
+    pub ambiguous_legacy_policy: AmbiguousLegacyPolicy,
+    /// Optional runtime directory override. The restricted candidate secret
+    /// store lives here (`candidate-secrets.v1.json`); when unset the sibling
+    /// `<output_dir>/../runtime` directory is used.
+    pub runtime_dir: Option<PathBuf>,
 }
 
 impl Default for UpdateConfig {
@@ -314,11 +325,31 @@ impl Default for UpdateConfig {
             user_agent: String::new(),
             request_timeout: 10.0,
             ffprobe_path: PathBuf::from("ffprobe"),
+            legacy_hls_listing: true,
+            ambiguous_legacy_policy: AmbiguousLegacyPolicy::First,
+            runtime_dir: None,
         }
     }
 }
 
 impl UpdateConfig {
+    /// Returns the runtime directory that hosts the restricted secret store.
+    ///
+    /// Explicit `IPTV_RS_RUNTIME_DIR`/`runtime_dir` wins; otherwise the
+    /// sibling `<output_dir>/../runtime` directory is used so the update and
+    /// relay processes share it in the production `/output` + `/runtime`
+    /// mount layout.
+    pub fn effective_runtime_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.runtime_dir {
+            return dir.clone();
+        }
+        match self.output_dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join("runtime"),
+            Some(_) => PathBuf::from("runtime"),
+            None => self.output_dir.join("runtime"),
+        }
+    }
+
     /// Loads `config.ini` then `user_config.ini`, applies environment overrides,
     /// and finally applies explicit CLI overrides.
     pub fn load(
@@ -338,6 +369,12 @@ impl UpdateConfig {
         }
 
         let mut config = Self::from_values(config_dir, output_dir, &values)?;
+        if let Ok(runtime) = std::env::var("IPTV_RS_RUNTIME_DIR") {
+            let runtime = runtime.trim();
+            if !runtime.is_empty() {
+                config.runtime_dir = Some(PathBuf::from(runtime));
+            }
+        }
         config.apply_env()?;
         config.apply_overrides(overrides)?;
         config.validate()?;
@@ -506,6 +543,14 @@ impl UpdateConfig {
             u64_value(values, "epg_retry_delay_ms", config.epg_retry_delay_ms)?;
         config.open_rtmp = bool_value(values, "open_rtmp", config.open_rtmp)?;
         config.open_headers = bool_value(values, "open_headers", config.open_headers)?;
+        config.legacy_hls_listing =
+            bool_value(values, "legacy_hls_listing", config.legacy_hls_listing)?;
+        if let Some(value) = value(values, "ambiguous_legacy_policy") {
+            config.ambiguous_legacy_policy =
+                AmbiguousLegacyPolicy::parse(&value).with_context(|| {
+                    format!("ambiguous_legacy_policy must be first or reject, got {value:?}")
+                })?;
+        }
         config.user_agent = value(values, "user_agent").unwrap_or_default();
         config.request_timeout = f64_value(values, "request_timeout", config.request_timeout)?;
         if let Some(path) = std::env::var_os("IPTV_RS_FFPROBE_PATH") {
