@@ -228,6 +228,7 @@ async fn copy_copies_video_fingerprint_and_normalizes_audio_to_aac_lc() {
     let mut settings = base_settings(&output_dir, TranscodeMode::Auto);
     settings.startup_min_segments = 2;
     settings.idle_seconds = 30.0;
+    seed_copy_verify_cache(&settings, &key, &ids);
     let app = RunningApp::start(
         settings,
         iptv_rs::catalog::Catalog::from_channels(vec![channel]),

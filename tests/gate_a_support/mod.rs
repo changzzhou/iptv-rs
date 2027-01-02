@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -20,6 +20,11 @@ use iptv_rs::compat::ids::stable_result_id;
 use iptv_rs::config::{Settings, TranscodeMode};
 use iptv_rs::domain::channel::{ChannelDefinition, ChannelKey};
 use iptv_rs::domain::source::{CandidateSource, SourceMetadata, SourceOrigin};
+use iptv_rs::hls::copy_cache::{
+    CachedCopyCandidate, copy_verify_cache_path, store_copy_verify_cache,
+};
+use iptv_rs::hls::output_profile::{CopyFingerprint, RationalFps};
+use iptv_rs::hls::sequence_state::resolve_state_dir;
 use m3u8_rs::{MediaPlaylist, Playlist};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -43,6 +48,9 @@ pub struct FakeSource {
     pub fail_status: Arc<AtomicUsize>,
     pub playlist_window: usize,
     pub request_counter: Arc<AtomicUsize>,
+    /// Artificial delay for segment GET responses (0 = disabled), used to
+    /// prove slow copy pre-verification never blocks the playlist request.
+    pub segment_response_delay_ms: Arc<AtomicU64>,
 }
 
 impl FakeSource {
@@ -57,6 +65,7 @@ impl FakeSource {
             fail_status: Arc::new(AtomicUsize::new(0)),
             playlist_window,
             request_counter: Arc::new(AtomicUsize::new(0)),
+            segment_response_delay_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -103,6 +112,12 @@ impl FakeSource {
 
     pub fn requests(&self) -> usize {
         self.request_counter.load(Ordering::SeqCst)
+    }
+
+    pub fn set_segment_response_delay(&self, delay: Duration) {
+        let millis = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.segment_response_delay_ms
+            .store(millis, Ordering::SeqCst);
     }
 }
 
@@ -227,6 +242,10 @@ async fn fake_segment(
     };
     if sequence >= source.produced() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let delay_ms = source.segment_response_delay_ms.load(Ordering::SeqCst);
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
     let path = &source.segments[sequence % source.segments.len()];
     match tokio::fs::read(path).await {
@@ -462,6 +481,55 @@ pub fn base_settings(output_dir: &Path, transcode_mode: TranscodeMode) -> Settin
         failed_idle_retry_max_seconds: 2.0,
         ..Settings::default()
     }
+}
+
+/// Persistent actual-fingerprint cache path for a test channel actor.
+pub fn copy_verify_cache_path_for(settings: &Settings, actor_id: &str) -> PathBuf {
+    let state_dir = resolve_state_dir(
+        &settings.effective_runtime_dir(),
+        settings.state_dir.as_deref(),
+    );
+    copy_verify_cache_path(&state_dir, actor_id)
+}
+
+/// Fingerprint matching the 160x90/20fps H.264 + AAC fixture stream after
+/// copy audio normalization. Fields not needed for safety are left unknown.
+pub fn test_copy_fingerprint() -> CopyFingerprint {
+    CopyFingerprint {
+        video_codec: "h264".to_string(),
+        video_profile: None,
+        video_level: None,
+        width: Some(160),
+        height: Some(90),
+        fps: Some(RationalFps::new(20, 1)),
+        pix_fmt: Some("yuv420p".to_string()),
+        bit_depth: Some(8),
+        b_frames: None,
+        gop_frames: None,
+        audio_codec: Some("aac_low".to_string()),
+        audio_sample_rate: Some(48_000),
+        audio_channels: Some(2),
+        audio_bitrate_kbps: Some(128),
+        video_bitrate_kbps: None,
+    }
+}
+
+/// Seeds a fresh persistent copy verification cache for auto-mode tests that
+/// want the first session to select copy immediately.
+pub fn seed_copy_verify_cache(settings: &Settings, actor_id: &str, candidate_ids: &[String]) {
+    let state_dir = resolve_state_dir(
+        &settings.effective_runtime_dir(),
+        settings.state_dir.as_deref(),
+    );
+    let candidates = candidate_ids
+        .iter()
+        .map(|candidate_id| CachedCopyCandidate {
+            candidate_id: candidate_id.clone(),
+            fingerprint: test_copy_fingerprint(),
+        })
+        .collect();
+    store_copy_verify_cache(&state_dir, actor_id, candidates)
+        .expect("seed copy verification cache");
 }
 
 pub fn parse_media_playlist(bytes: &[u8]) -> MediaPlaylist {

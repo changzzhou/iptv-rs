@@ -919,3 +919,84 @@ async fn auto_copy_requires_two_actually_verified_same_fingerprint_candidates() 
     fake_primary.stop().await;
     fake_backup.stop().await;
 }
+
+/// Auto copy pre-verification must run off the session-start path. On a source
+/// whose first segment takes longer than `playlist_wait_seconds`, the first
+/// `/hls` request must return a retryable 503 at the configured wait budget —
+/// never after the background copy-verification budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_copy_verification_never_delays_first_hls_request() {
+    let directory = tempdir();
+    let source_dir = directory.path().join("slow-copy-src");
+    fs::create_dir_all(&source_dir).expect("source dir");
+    let segments = generate_source_segments(&source_dir, "h264");
+    let (fake_primary, primary, _unused) = spawn_fake_hls(segments.clone(), 4).await;
+    let (fake_backup, backup, _unused2) = spawn_fake_hls(segments, 4).await;
+    primary.set_segment_response_delay(Duration::from_millis(1500));
+    backup.set_segment_response_delay(Duration::from_millis(1500));
+
+    let metadata = SourceMetadata {
+        video_codec: Some("avc1.42c00a".to_string()),
+        audio_codec: Some("mp4a.40.2".to_string()),
+        width: Some(160),
+        height: Some(90),
+        fps: Some(20.0),
+        ..SourceMetadata::default()
+    };
+    let (channel, ids) = make_channel_with_metadata(
+        "AutoCopySlow",
+        "SlowFirstSegment",
+        vec![
+            (
+                format!("{}/source/primary/index.m3u8", fake_primary.base_url),
+                BTreeMap::new(),
+                metadata.clone(),
+            ),
+            (
+                format!("{}/source/primary/index.m3u8", fake_backup.base_url),
+                BTreeMap::new(),
+                metadata,
+            ),
+        ],
+    );
+    let output = directory.path().join("output");
+    fs::create_dir_all(&output).expect("output dir");
+
+    let mut settings = base_settings(&output, TranscodeMode::Auto);
+    settings.playlist_wait_seconds = 0.5;
+    settings.upstream_read_timeout_seconds = 2.0;
+    settings.first_segment_timeout_seconds = 5.0;
+    settings.idle_seconds = 30.0;
+    let app = RunningApp::start(settings, Catalog::from_channels(vec![channel])).await;
+    let client = http_client();
+
+    let started = Instant::now();
+    let response = client
+        .get(format!("{}/hls/{}.m3u8", app.base_url, ids[0]))
+        .timeout(Duration::from_millis(1700))
+        .send()
+        .await
+        .expect("first /hls request must not wait for copy pre-verification");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "slow first segment should return a retryable 503"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "first /hls latency {elapsed:?} exceeded playlist_wait_seconds plus margin; \
+         copy pre-verification likely blocked the session-start path"
+    );
+    let body = response.text().await.expect("503 response body");
+    assert!(
+        body.contains("playlist_not_ready") || body.contains("startup_timeout"),
+        "unexpected 503 body: {body}"
+    );
+
+    primary.set_segment_response_delay(Duration::ZERO);
+    backup.set_segment_response_delay(Duration::ZERO);
+    app.stop().await;
+    fake_primary.stop().await;
+    fake_backup.stop().await;
+}

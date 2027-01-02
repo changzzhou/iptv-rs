@@ -12,8 +12,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use gate_a_support::*;
-use iptv_rs::config::TranscodeMode;
+use iptv_rs::config::{Settings, TranscodeMode};
 use iptv_rs::domain::source::SourceMetadata;
+use iptv_rs::hls::sequence_state::{
+    SequenceStateStore, channel_backup_path, channel_state_path, resolve_state_dir,
+};
 use serde_json::Value;
 use tokio::net::TcpListener;
 
@@ -140,6 +143,170 @@ async fn sequence_state_survives_restart_and_never_regresses() {
     assert!(
         String::from_utf8_lossy(&body).contains("#EXT-X-DISCONTINUITY\n"),
         "first segment of a restarted session must carry a discontinuity"
+    );
+
+    app.stop().await;
+    fake.stop().await;
+}
+
+fn seed_published_sequence_state(
+    settings: &Settings,
+    actor_id: &str,
+    last_sequence: u64,
+    discontinuity: u64,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let state_dir = resolve_state_dir(
+        &settings.effective_runtime_dir(),
+        settings.state_dir.as_deref(),
+    );
+    let mut store =
+        SequenceStateStore::open(&state_dir, actor_id, settings.sequence_reservation_block)
+            .expect("open sequence state");
+    store
+        .ensure_reserved(last_sequence, Some(discontinuity))
+        .expect("persist sequence state");
+    drop(store);
+    (
+        channel_state_path(&state_dir, actor_id),
+        channel_backup_path(&state_dir, actor_id),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_primary_recovers_valid_backup_without_zero_reset() {
+    let directory = tempdir();
+    let source_dir = directory.path().join("backup-state-src");
+    std::fs::create_dir_all(&source_dir).expect("source dir");
+    let segments = generate_source_segments(&source_dir, "h264");
+    let (fake, _primary, _backup) = spawn_fake_hls(segments, 4).await;
+    let (channel, ids) = make_channel(
+        "恢复",
+        "BACKUP",
+        vec![format!("{}/source/primary/index.m3u8", fake.base_url)],
+    );
+    let key = channel.key.as_str().to_string();
+    let output = directory.path().join("output");
+    std::fs::create_dir_all(&output).expect("output dir");
+    let mut settings = base_settings(&output, TranscodeMode::Normalize);
+    settings.runtime_dir = Some(output.join("runtime"));
+    settings.idle_seconds = 30.0;
+
+    let (primary_path, backup_path) = seed_published_sequence_state(&settings, &key, 500, 7);
+    assert!(backup_path.is_file(), "reliable backup state must exist");
+    std::fs::write(&primary_path, b"{corrupt primary state").expect("corrupt primary");
+
+    let app = RunningApp::start(
+        settings,
+        iptv_rs::catalog::Catalog::from_channels(vec![channel]),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let response = wait_for_playlist_200(
+        &client,
+        &format!("{}/hls/{}.m3u8", app.base_url, ids[0]),
+        Duration::from_secs(20),
+    )
+    .await;
+    let body = response.bytes().await.expect("playlist body");
+    let playlist = parse_media_playlist(&body);
+
+    assert!(
+        playlist.media_sequence >= 512,
+        "valid backup must keep the media high-water after primary corruption: {}",
+        playlist.media_sequence
+    );
+    assert!(
+        playlist.discontinuity_sequence >= 7,
+        "discontinuity sequence must not regress after backup recovery: {}",
+        playlist.discontinuity_sequence
+    );
+    assert!(
+        String::from_utf8_lossy(&body).contains("#EXT-X-DISCONTINUITY\n"),
+        "recovered session must publish a discontinuity before its first segment"
+    );
+
+    let persisted: Value =
+        serde_json::from_slice(&std::fs::read(&primary_path).expect("restored primary state"))
+            .expect("restored state JSON");
+    assert!(
+        persisted["discontinuity_sequence_high_water"]
+            .as_u64()
+            .is_some_and(|value| value >= 8),
+        "first segment after backup recovery must persist the next discontinuity high-water: {persisted}"
+    );
+
+    app.stop().await;
+    fake.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_primary_without_backup_uses_epoch_high_water_not_zero() {
+    let directory = tempdir();
+    let source_dir = directory.path().join("epoch-state-src");
+    std::fs::create_dir_all(&source_dir).expect("source dir");
+    let segments = generate_source_segments(&source_dir, "h264");
+    let (fake, _primary, _backup) = spawn_fake_hls(segments, 4).await;
+    let (channel, ids) = make_channel(
+        "恢复",
+        "NOBACKUP",
+        vec![format!("{}/source/primary/index.m3u8", fake.base_url)],
+    );
+    let key = channel.key.as_str().to_string();
+    let output = directory.path().join("output");
+    std::fs::create_dir_all(&output).expect("output dir");
+    let mut settings = base_settings(&output, TranscodeMode::Normalize);
+    settings.runtime_dir = Some(output.join("runtime"));
+    settings.idle_seconds = 30.0;
+
+    let (primary_path, backup_path) = seed_published_sequence_state(&settings, &key, 500, 7);
+    std::fs::remove_file(&backup_path).expect("remove backup");
+    std::fs::write(&primary_path, b"not json and no backup").expect("corrupt primary");
+
+    let app = RunningApp::start(
+        settings,
+        iptv_rs::catalog::Catalog::from_channels(vec![channel]),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let response = wait_for_playlist_200(
+        &client,
+        &format!("{}/hls/{}.m3u8", app.base_url, ids[0]),
+        Duration::from_secs(20),
+    )
+    .await;
+    let body = response.bytes().await.expect("playlist body");
+    let playlist = parse_media_playlist(&body);
+
+    assert!(
+        playlist.media_sequence > 512,
+        "corrupt state without backup must use an epoch high-water, not media sequence 0: {}",
+        playlist.media_sequence
+    );
+    assert!(
+        playlist.discontinuity_sequence > 7,
+        "corrupt state without backup must use a positive epoch discontinuity high-water: {}",
+        playlist.discontinuity_sequence
+    );
+    assert!(
+        String::from_utf8_lossy(&body).contains("#EXT-X-DISCONTINUITY\n"),
+        "corrupt-recovered session must publish a discontinuity before its first segment"
+    );
+
+    let persisted: Value = serde_json::from_slice(
+        &std::fs::read(&primary_path).expect("persisted epoch fallback state"),
+    )
+    .expect("persisted fallback JSON");
+    assert!(
+        persisted["next_media_seq_reserved"]
+            .as_u64()
+            .is_some_and(|value| value > 512),
+        "epoch fallback high-water must be persisted before/at first publish: {persisted}"
+    );
+    assert!(
+        persisted["discontinuity_sequence_high_water"]
+            .as_u64()
+            .is_some_and(|value| value > 7),
+        "discontinuity high-water must be persisted: {persisted}"
     );
 
     app.stop().await;
@@ -503,6 +670,7 @@ async fn copy_session_never_mixes_profile_on_actual_fingerprint_mismatch() {
     settings.failed_idle_retry_initial_seconds = 0.5;
     settings.failed_idle_retry_max_seconds = 1.0;
     settings.same_source_retries = 0;
+    seed_copy_verify_cache(&settings, &key, &ids);
     let app = RunningApp::start(
         settings,
         iptv_rs::catalog::Catalog::from_channels(vec![channel]),

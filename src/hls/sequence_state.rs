@@ -76,14 +76,16 @@ impl SequenceState {
         Ok(state)
     }
 
-    /// Clamps a loaded state to sane invariants.
+    /// Clamps a loaded state to sane invariants: a reservation must never be
+    /// zero and must always exceed the last published sequence.
     pub fn sanitize(&mut self, reservation_block: u64) {
         let block = reservation_block.max(1);
-        if self.next_media_seq_reserved == 0 {
-            let base = self
-                .last_published_sequence
-                .map_or(0, |sequence| sequence + 1);
-            self.next_media_seq_reserved = ((base / block) + 1) * block;
+        let minimum_next = self
+            .last_published_sequence
+            .map_or(0, |sequence| sequence.saturating_add(1));
+        if self.next_media_seq_reserved == 0 || self.next_media_seq_reserved < minimum_next {
+            let blocks = minimum_next.div_ceil(block).max(1);
+            self.next_media_seq_reserved = blocks.saturating_mul(block);
         }
     }
 }
@@ -115,6 +117,7 @@ impl From<io::Error> for StateError {
 /// Single-writer, file-locked sequence state store for one channel.
 pub struct SequenceStateStore {
     path: PathBuf,
+    backup_path: PathBuf,
     lock_path: PathBuf,
     _lock: File,
     state: SequenceState,
@@ -161,8 +164,19 @@ impl SequenceStateStore {
         let channel_dir = state_dir.join("channels");
         fs::create_dir_all(&channel_dir)?;
         let path = channel_dir.join(format!("{channel}.json"));
+        let backup_path = channel_backup_path(state_dir, channel);
         let lock_path = channel_dir.join(format!("{channel}.lock"));
         let lock = acquire_lock(&lock_path)?;
+
+        let legacy_path = legacy_channel
+            .filter(|legacy| *legacy != channel)
+            .map(|legacy| channel_dir.join(format!("{legacy}.json")));
+        // Any existing primary/backup/legacy/quarantined file is evidence of a
+        // prior run: corruption recovery must never look like a first start.
+        let prior_evidence = path.exists()
+            || backup_path.exists()
+            || legacy_path.as_ref().is_some_and(|legacy| legacy.exists())
+            || has_corrupt_evidence(&channel_dir, channel);
 
         let mut corrupt_recovered = false;
         let state = match fs::read(&path) {
@@ -175,29 +189,67 @@ impl SequenceStateStore {
                 Err(_) => {
                     corrupt_recovered = true;
                     quarantine_corrupt(&path);
-                    safe_corrupt_fallback(channel, reservation_block)
+                    recover_state(
+                        &backup_path,
+                        channel,
+                        reservation_block,
+                        prior_evidence,
+                        &mut corrupt_recovered,
+                    )
                 }
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let migrated = legacy_channel
-                    .filter(|legacy| *legacy != channel)
-                    .and_then(|legacy| {
-                        let legacy_path = channel_dir.join(format!("{legacy}.json"));
-                        let bytes = fs::read(&legacy_path).ok()?;
-                        SequenceState::from_json(&bytes, legacy).ok()
-                    })
-                    .map(|mut state| {
-                        state.channel = channel.to_string();
-                        state.sanitize(reservation_block);
-                        state.epoch = state.epoch.saturating_add(1);
-                        if let Ok(encoded) = serde_json::to_vec_pretty(&state) {
-                            let _ = atomic_write_fsync(&path, &encoded);
+                let mut state = None;
+                if let (Some(legacy), Some(legacy_path)) = (
+                    legacy_channel.filter(|legacy| *legacy != channel),
+                    legacy_path.as_ref(),
+                ) {
+                    match fs::read(legacy_path) {
+                        Ok(bytes) => match SequenceState::from_json(&bytes, legacy) {
+                            Ok(mut migrated) => {
+                                migrated.channel = channel.to_string();
+                                migrated.sanitize(reservation_block);
+                                migrated.epoch = migrated.epoch.saturating_add(1);
+                                if let Ok(encoded) = serde_json::to_vec_pretty(&migrated) {
+                                    let _ = atomic_write_fsync(&path, &encoded);
+                                }
+                                state = Some(migrated);
+                            }
+                            Err(_) => {
+                                corrupt_recovered = true;
+                                quarantine_corrupt(legacy_path);
+                            }
+                        },
+                        Err(legacy_error) if legacy_error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            corrupt_recovered = true;
                         }
-                        state
-                    });
-                migrated.unwrap_or_else(|| SequenceState::fresh(channel, reservation_block))
+                    }
+                }
+                state.unwrap_or_else(|| {
+                    recover_state(
+                        &backup_path,
+                        channel,
+                        reservation_block,
+                        prior_evidence,
+                        &mut corrupt_recovered,
+                    )
+                })
             }
-            Err(error) => return Err(StateError::Io(error)),
+            Err(_) => {
+                // An existing state path could not be read: never treat this
+                // as a first start. Try the backup, then use a safe epoch-based
+                // high-water mark (publication still requires a durable write).
+                corrupt_recovered = true;
+                quarantine_corrupt(&path);
+                recover_state(
+                    &backup_path,
+                    channel,
+                    reservation_block,
+                    true,
+                    &mut corrupt_recovered,
+                )
+            }
         };
 
         let mut state = state;
@@ -206,6 +258,7 @@ impl SequenceStateStore {
         }
         let mut store = Self {
             path,
+            backup_path,
             lock_path,
             _lock: lock,
             state,
@@ -213,8 +266,9 @@ impl SequenceStateStore {
             corrupt_recovered,
             writes: 0,
         };
-        // Persist epoch/fresh state eagerly. If this fails the store still
-        // opens and every later write will fail closed, preventing publication.
+        // Persist epoch/fresh/recovered state eagerly (backup + primary). If
+        // this fails, every later write before publication will also fail and
+        // block publication instead of serving from an unpersisted state.
         let _ = store.persist();
         Ok(store)
     }
@@ -272,19 +326,27 @@ impl SequenceStateStore {
             return Ok(());
         }
         next.updated_at_unix_ms = unix_millis();
-        let bytes = serde_json::to_vec_pretty(&next)
-            .map_err(|error| StateError::Corrupt(error.to_string()))?;
-        atomic_write_fsync(&self.path, &bytes)?;
+        self.persist_state(&next)?;
         self.state = next;
         self.writes = self.writes.saturating_add(1);
         Ok(())
     }
 
     fn persist(&mut self) -> Result<(), StateError> {
-        let bytes = serde_json::to_vec_pretty(&self.state)
-            .map_err(|error| StateError::Corrupt(error.to_string()))?;
-        atomic_write_fsync(&self.path, &bytes)?;
+        self.persist_state(&self.state)?;
         self.writes = self.writes.saturating_add(1);
+        Ok(())
+    }
+
+    /// Persists the backup first and then the primary state file; both writes
+    /// are atomic + fsynced before the caller may publish a segment. If the
+    /// primary write fails the previous primary (or a valid backup) remains
+    /// usable, and the caller receives an error so nothing is published.
+    fn persist_state(&self, state: &SequenceState) -> Result<(), StateError> {
+        let bytes = serde_json::to_vec_pretty(state)
+            .map_err(|error| StateError::Corrupt(error.to_string()))?;
+        atomic_write_fsync(&self.backup_path, &bytes)?;
+        atomic_write_fsync(&self.path, &bytes)?;
         Ok(())
     }
 }
@@ -299,6 +361,13 @@ pub fn resolve_state_dir(runtime_dir: &Path, configured: Option<&Path>) -> PathB
 /// Returns the state file path for one channel.
 pub fn channel_state_path(state_dir: &Path, channel: &str) -> PathBuf {
     state_dir.join("channels").join(format!("{channel}.json"))
+}
+
+/// Returns the backup state file path for one channel.
+pub fn channel_backup_path(state_dir: &Path, channel: &str) -> PathBuf {
+    state_dir
+        .join("channels")
+        .join(format!("{channel}.json.bak"))
 }
 
 /// Atomically writes `bytes` to `path`: temp file in the same directory,
@@ -338,19 +407,79 @@ pub fn atomic_write_fsync(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn quarantine_corrupt(path: &Path) {
-    let backup = path.with_extension(format!("corrupt.{}.{}", std::process::id(), unix_millis()));
-    let _ = fs::rename(path, backup);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let backup_name = format!(
+        "{file_name}.corrupt.{}.{}",
+        std::process::id(),
+        unix_millis()
+    );
+    let _ = fs::rename(path, path.with_file_name(backup_name));
 }
 
-fn safe_corrupt_fallback(channel: &str, reservation_block: u64) -> SequenceState {
+fn has_corrupt_evidence(channel_dir: &Path, channel: &str) -> bool {
+    let prefix = format!("{channel}.json");
+    let Ok(entries) = fs::read_dir(channel_dir) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name.starts_with(&prefix) && name.contains(".corrupt.")
+    })
+}
+
+/// Recovers state after a corrupt/missing primary: prefer the backup, then an
+/// epoch-based safe high-water mark. Only a channel with no prior state
+/// evidence (truly first start) may begin at sequence 0.
+fn recover_state(
+    backup_path: &Path,
+    channel: &str,
+    reservation_block: u64,
+    prior_evidence: bool,
+    corrupt_recovered: &mut bool,
+) -> SequenceState {
+    if let Ok(bytes) = fs::read(backup_path) {
+        match SequenceState::from_json(&bytes, channel) {
+            Ok(mut state) => {
+                *corrupt_recovered = true;
+                state.sanitize(reservation_block);
+                state.epoch = state.epoch.saturating_add(1);
+                return state;
+            }
+            Err(_) => {
+                *corrupt_recovered = true;
+                quarantine_corrupt(backup_path);
+            }
+        }
+    }
+    if prior_evidence {
+        *corrupt_recovered = true;
+        safe_epoch_fallback(channel, reservation_block)
+    } else {
+        SequenceState::fresh(channel, reservation_block)
+    }
+}
+
+/// Epoch/time-derived safe high-water for corrupt-state recovery. It carries
+/// positive history (so the actor never starts from 0) and both a media and a
+/// discontinuity sequence floor that only move forward across restarts.
+fn safe_epoch_fallback(channel: &str, reservation_block: u64) -> SequenceState {
     let block = reservation_block.max(1);
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(1, |duration| duration.as_secs());
+        .map_or(1, |duration| duration.as_secs())
+        .max(1);
+    let media_high_water = seconds.saturating_mul(block).max(block);
     let mut state = SequenceState::fresh(channel, block);
-    // Jump forward to a time-derived high-water mark so a corrupted state file
-    // never lets a restarted writer reuse a previously published sequence.
-    state.next_media_seq_reserved = seconds.saturating_mul(block).max(block);
+    state.next_media_seq_reserved = media_high_water;
+    state.discontinuity_sequence_high_water = seconds;
+    state.last_published_sequence = Some(media_high_water.saturating_sub(1));
+    state.epoch = 1;
     state
 }
 
@@ -430,8 +559,19 @@ mod tests {
         fs::write(&path, b"{not valid json").expect("corrupt state");
         let store = SequenceStateStore::open(&state_dir, "chan", 128).expect("open");
         assert!(store.corrupt_recovered());
+        assert!(
+            store.state().has_history(),
+            "corrupt recovery must not look like a first start"
+        );
         assert!(store.state().next_media_seq_reserved >= 128);
         assert!(store.state().next_media_seq_reserved > 128);
+        assert!(store.state().discontinuity_sequence_high_water >= 1);
+        assert!(store.state().last_published_sequence.is_some());
+        // The epoch-based fallback high-water is persisted eagerly so a second
+        // restart cannot observe a fresh/zero state.
+        let persisted = fs::read(&path).expect("persisted recovered state");
+        let parsed = SequenceState::from_json(&persisted, "chan").expect("valid persisted state");
+        assert!(parsed.has_history());
         let quarantined: Vec<_> = fs::read_dir(path.parent().unwrap())
             .expect("read dir")
             .filter_map(Result::ok)
@@ -470,6 +610,85 @@ mod tests {
         state.version = 99;
         let bytes = serde_json::to_vec(&state).unwrap();
         assert!(SequenceState::from_json(&bytes, "chan").is_err());
+    }
+
+    #[test]
+    fn corrupt_primary_recovers_valid_backup_without_regression() {
+        let dir = tempdir().expect("temp dir");
+        let state_dir = dir.path().join("state");
+        let mut store = SequenceStateStore::open(&state_dir, "chan", 128).expect("open");
+        store.ensure_reserved(0, None).expect("reserve 0");
+        store.ensure_reserved(500, Some(7)).expect("reserve 500");
+        let reserved = store.state().next_media_seq_reserved;
+        let disc = store.state().discontinuity_sequence_high_water;
+        assert!(reserved >= 512);
+        assert_eq!(disc, 7);
+        drop(store);
+
+        let primary = channel_state_path(&state_dir, "chan");
+        let backup = super::channel_backup_path(&state_dir, "chan");
+        assert!(
+            backup.is_file(),
+            "backup state must be written alongside primary"
+        );
+        fs::write(&primary, b"{corrupt primary").expect("corrupt primary");
+
+        let reopened = SequenceStateStore::open(&state_dir, "chan", 128).expect("reopen");
+        assert!(reopened.corrupt_recovered());
+        assert!(reopened.state().has_history());
+        assert_eq!(reopened.state().next_media_seq_reserved, reserved);
+        assert_eq!(reopened.state().discontinuity_sequence_high_water, disc);
+        assert_eq!(reopened.state().last_published_sequence, Some(500));
+        // Primary was restored from the backup.
+        let restored = fs::read_to_string(&primary).expect("restored primary");
+        let parsed = SequenceState::from_json(restored.as_bytes(), "chan").expect("valid");
+        assert_eq!(parsed.next_media_seq_reserved, reserved);
+    }
+
+    #[test]
+    fn corrupt_primary_without_backup_uses_epoch_high_water_not_zero() {
+        let dir = tempdir().expect("temp dir");
+        let state_dir = dir.path().join("state");
+        let primary = channel_state_path(&state_dir, "chan");
+        fs::create_dir_all(primary.parent().unwrap()).expect("state dir");
+        fs::write(&primary, b"not-json-and-no-backup").expect("corrupt primary");
+
+        let mut store = SequenceStateStore::open(&state_dir, "chan", 128).expect("open");
+        assert!(store.corrupt_recovered());
+        assert!(store.state().has_history());
+        assert!(
+            store.state().next_media_seq_reserved > 128,
+            "corrupt recovery must use a positive epoch high-water: {:?}",
+            store.state()
+        );
+        assert!(store.state().last_published_sequence.is_some());
+        assert!(store.state().discontinuity_sequence_high_water >= 1);
+
+        // First write-ahead reservation before publishing must persist and
+        // keep both media and discontinuity floors monotonic.
+        let next_seq = store.state().next_media_seq_reserved;
+        let next_disc = store.state().discontinuity_sequence_high_water + 1;
+        store
+            .ensure_reserved(next_seq, Some(next_disc))
+            .expect("reserve after recovery");
+        assert!(store.state().next_media_seq_reserved >= next_seq);
+        assert!(store.state().discontinuity_sequence_high_water >= next_disc);
+        let persisted = fs::read(&primary).expect("persisted");
+        let parsed = SequenceState::from_json(&persisted, "chan").expect("valid persisted");
+        assert!(parsed.next_media_seq_reserved >= next_seq);
+        assert!(parsed.discontinuity_sequence_high_water >= next_disc);
+    }
+
+    #[test]
+    fn truly_first_start_without_any_state_evidence_starts_at_zero() {
+        let dir = tempdir().expect("temp dir");
+        let state_dir = dir.path().join("state");
+        let store = SequenceStateStore::open(&state_dir, "chan", 128).expect("open");
+        assert!(!store.corrupt_recovered());
+        assert!(!store.state().has_history());
+        assert_eq!(store.state().next_media_seq_reserved, 128);
+        assert_eq!(store.state().discontinuity_sequence_high_water, 0);
+        assert_eq!(store.state().last_published_sequence, None);
     }
 
     #[test]

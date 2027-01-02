@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,13 +19,16 @@ use crate::domain::health::{
     HealthConfig, HealthTracker, SourceBackoff, SwitchDecision, SwitchGuard, SwitchReason,
 };
 use crate::domain::playlist::{PlaylistConfig, PlaylistRender, PlaylistWriter};
-use crate::domain::source::SourceOrigin;
+use crate::domain::source::{CandidateSource, SourceOrigin};
+use crate::hls::copy_cache::{
+    COPY_VERIFY_CACHE_TTL_SECONDS, CachedCopyCandidate, CopyVerifyCache, load_copy_verify_cache,
+    now_unix_ms, store_copy_verify_cache,
+};
 use crate::hls::error::{
     ErrorClass, FailedIdlePolicy, HttpProbeResult, RetryPolicy, probe_source_http,
 };
 use crate::hls::output_profile::{
     CopyFingerprint, CopyGroup, OutputFingerprint, VideoStrategy, resolve_copy_group,
-    resolve_session_strategy,
 };
 use crate::hls::producer::{
     NormalizePipeline, ProducerConfig, ProducerEvent, ProducerHandle, ProducerProfile,
@@ -446,24 +449,21 @@ pub(crate) async fn spawn_channel_actor(
         None
     };
 
-    let (next_media_seq, disc_high_water, had_previous_session, corrupt_recovered) =
-        match &sequence_store {
-            Some(store) => {
-                let state = store.state();
-                let next = if state.has_history() {
-                    state.next_media_seq_reserved
-                } else {
-                    0
-                };
-                (
-                    next,
-                    state.discontinuity_sequence_high_water,
-                    state.has_history(),
-                    store.corrupt_recovered(),
-                )
-            }
-            None => (0, 0, false, false),
-        };
+    let (next_media_seq, disc_high_water, had_previous_session) = match &sequence_store {
+        Some(store) => {
+            let state = store.state();
+            // Corrupt/backup recovery always carries positive history; only a
+            // truly first start (no prior state evidence) begins at 0.
+            let recovered = state.has_history() || store.corrupt_recovered();
+            let next = if recovered {
+                state.next_media_seq_reserved
+            } else {
+                0
+            };
+            (next, state.discontinuity_sequence_high_water, recovered)
+        }
+        None => (0, 0, false),
+    };
 
     let initial = empty_snapshot(&channel, &settings, next_media_seq);
     let (snapshot_tx, _) = watch::channel(Arc::new(initial));
@@ -490,7 +490,6 @@ pub(crate) async fn spawn_channel_actor(
         next_media_seq,
         disc_high_water,
         had_previous_session,
-        corrupt_recovered,
     );
     let join = tokio::spawn(actor.run());
 
@@ -612,6 +611,7 @@ struct ChannelActor {
     /// Candidate indices actually verified with a matching copy fingerprint
     /// (pre-verified copy group + runtime first-segment verification).
     verified_copy_candidates: HashSet<usize>,
+    copy_verify_inflight: Arc<AtomicBool>,
     auto_copy_fallback_used: bool,
     hw_decode_fallback_used: bool,
     session_visible: bool,
@@ -688,7 +688,6 @@ impl ChannelActor {
         next_media_seq: u64,
         disc_high_water: u64,
         had_previous_session: bool,
-        corrupt_recovered: bool,
     ) -> Self {
         let catalog_candidates = channel.candidates.clone();
         let actor_key = ChannelKey::from_trusted(actor_id.clone());
@@ -702,17 +701,23 @@ impl ChannelActor {
         let backoffs = (0..channel.candidates.len())
             .map(|_| SourceBackoff::default())
             .collect();
-        let video_strategy = resolve_session_strategy(
-            settings.transcode_mode,
-            &channel.candidates,
-            settings.copy_min_verified_candidates,
-        );
+        // Auto copy selection is decided synchronously at session start from
+        // the persistent verified-fingerprint cache; an initial actor snapshot
+        // must never claim copy before that check.
+        let (video_strategy, copy_group, copy_no_failover_override) = match settings.transcode_mode
+        {
+            TranscodeMode::Copy => (
+                VideoStrategy::Copy,
+                resolve_copy_group(&channel.candidates, settings.copy_min_verified_candidates),
+                channel.candidates.len() < 2,
+            ),
+            TranscodeMode::Auto | TranscodeMode::Normalize => {
+                (VideoStrategy::Normalize, None, false)
+            }
+        };
         let output_fingerprint = OutputFingerprint::normalize(&settings, &channel.candidates);
-        let copy_group =
-            resolve_copy_group(&channel.candidates, settings.copy_min_verified_candidates);
         let persist_blocked = settings.persist_sequence_state && sequence_store.is_none();
         let normalize_pipeline = producer_config.normalize_pipeline;
-        let _ = corrupt_recovered;
         let mut actor = Self {
             channel,
             actor_id,
@@ -752,8 +757,9 @@ impl ChannelActor {
             output_fingerprint,
             copy_group,
             session_copy_fingerprint: None,
-            copy_no_failover_override: false,
+            copy_no_failover_override,
             verified_copy_candidates: HashSet::new(),
+            copy_verify_inflight: Arc::new(AtomicBool::new(false)),
             auto_copy_fallback_used: false,
             hw_decode_fallback_used: false,
             session_visible: false,
@@ -937,7 +943,7 @@ impl ChannelActor {
             }
         };
         self.permit = Some(permit);
-        self.prepare_session_plan().await;
+        self.prepare_session_plan();
         self.begin_session(now, was_failed_idle);
         let initial_index = self.choose_initial_candidate(now);
         self.spawn_producer_for(initial_index, now, ProducerStart::SessionStart)
@@ -952,75 +958,130 @@ impl ChannelActor {
         ChannelKey::from_trusted(self.actor_id.clone())
     }
 
-    /// Resolves the session output plan. In `auto` mode a candidate copy
-    /// group must be *actually verified* (first segment TS + ffprobe
-    /// fingerprint of at least two candidates); when that fails the session
-    /// conservatively normalizes instead of claiming a copy group.
-    async fn prepare_session_plan(&mut self) {
+    /// Resolves the session output plan without ever waiting on network or
+    /// ffprobe work.
+    ///
+    /// In `auto` mode, `copy` is selected only when a fresh persistent cache
+    /// already proves at least two metadata-eligible candidates share the same
+    /// actual copy fingerprint. On a cache miss, stale/insufficient cache, or
+    /// mismatch, this session immediately normalizes and a bounded background
+    /// task verifies candidates for a later session.
+    ///
+    /// Explicit `transcode_mode=copy` remains an operator override and does
+    /// not depend on the verification cache.
+    fn prepare_session_plan(&mut self) {
         self.refresh_session_plan();
         self.verified_copy_candidates.clear();
-        // `auto` copy selection is metadata-prefiltered and must be backed by
-        // actual verification of at least two same-fingerprint candidates
-        // before the session is allowed to claim copy. Explicit
-        // `transcode_mode=copy` is an operator override: it does not probe
-        // backup candidates at startup (failover candidates are verified by
-        // their first segment when actually used).
-        if self.settings.transcode_mode == TranscodeMode::Auto
-            && self.video_strategy == VideoStrategy::Copy
-        {
-            let candidate_indices = self
-                .copy_group
-                .as_ref()
-                .map(|group| group.candidate_indices.clone())
-                .unwrap_or_default();
-            match self.verify_copy_group_actual(&candidate_indices).await {
-                Some(group) => {
-                    for index in &group.candidate_indices {
-                        self.verified_copy_candidates.insert(*index);
-                    }
-                    self.copy_group = Some(group);
-                }
-                None => {
-                    self.video_strategy = VideoStrategy::Normalize;
-                    self.copy_group = None;
-                }
-            }
-        }
-        self.copy_no_failover_override = match self.video_strategy {
-            VideoStrategy::Copy => {
-                if self.settings.transcode_mode == TranscodeMode::Auto {
-                    self.verified_copy_candidates.len() < 2
-                        || self
-                            .copy_group
-                            .as_ref()
-                            .is_none_or(|group| group.candidate_indices.len() < 2)
-                } else {
-                    self.channel.candidates.len() < 2
-                }
-            }
-            VideoStrategy::Normalize => false,
-        };
-    }
 
-    /// Recomputes the session output plan from the current candidate pool.
-    ///
-    /// Only called at session start or while the actor is idle/FailedIdle; an
-    /// active session keeps its pinned output fingerprint until it ends.
-    fn refresh_session_plan(&mut self) {
-        self.video_strategy = resolve_session_strategy(
-            self.settings.transcode_mode,
+        if self.settings.transcode_mode != TranscodeMode::Auto {
+            return;
+        }
+
+        let required = self.settings.copy_min_verified_candidates.max(2);
+        let metadata_group = resolve_copy_group(
             &self.channel.candidates,
             self.settings.copy_min_verified_candidates,
         );
+        let state_dir = resolve_state_dir(
+            &self.producer_config.runtime_dir,
+            self.settings.state_dir.as_deref(),
+        );
+        let cache = load_copy_verify_cache(&state_dir, &self.actor_id)
+            .filter(|cache| cache.is_fresh(now_unix_ms(), COPY_VERIFY_CACHE_TTL_SECONDS));
+
+        if let (Some(metadata_group), Some(cache)) = (metadata_group.as_ref(), cache.as_ref())
+            && let Some((group, verified_indices)) = cached_copy_group(
+                &self.channel.candidates,
+                &metadata_group.candidate_indices,
+                cache,
+                required,
+            )
+        {
+            self.video_strategy = VideoStrategy::Copy;
+            self.copy_group = Some(group);
+            self.verified_copy_candidates = verified_indices.into_iter().collect();
+            self.copy_no_failover_override = false;
+            return;
+        }
+
+        // Cache missing/stale/insufficient: this session normalizes right away.
+        self.video_strategy = VideoStrategy::Normalize;
+        self.copy_group = None;
+        self.copy_no_failover_override = false;
+
+        if let Some(metadata_group) = metadata_group {
+            let candidate_indices = metadata_group.candidate_indices;
+            if candidate_indices.len() >= required {
+                self.spawn_copy_verification(candidate_indices, required, state_dir);
+            }
+        }
+    }
+
+    /// Recomputes the conservative session output plan from the current
+    /// candidate pool. `prepare_session_plan` upgrades `auto` to `copy` only
+    /// after a fresh persistent actual-fingerprint cache proves a group.
+    fn refresh_session_plan(&mut self) {
         self.normalize_pipeline = self.producer_config.normalize_pipeline;
         self.output_fingerprint =
             OutputFingerprint::normalize(&self.settings, &self.channel.candidates);
-        self.copy_group = resolve_copy_group(
-            &self.channel.candidates,
-            self.settings.copy_min_verified_candidates,
-        );
-        self.copy_no_failover_override =
-            self.video_strategy == VideoStrategy::Copy && self.channel.candidates.len() < 2;
+        let (video_strategy, copy_group, copy_no_failover_override) =
+            match self.settings.transcode_mode {
+                TranscodeMode::Copy => (
+                    VideoStrategy::Copy,
+                    resolve_copy_group(
+                        &self.channel.candidates,
+                        self.settings.copy_min_verified_candidates,
+                    ),
+                    self.channel.candidates.len() < 2,
+                ),
+                TranscodeMode::Auto | TranscodeMode::Normalize => {
+                    (VideoStrategy::Normalize, None, false)
+                }
+            };
+        self.video_strategy = video_strategy;
+        self.copy_group = copy_group;
+        self.copy_no_failover_override = copy_no_failover_override;
+    }
+
+    /// Schedules a bounded background verification for a future session.
+    /// Only one verification per actor can be in flight at a time; the task is
+    /// detached from the actor mailbox so slow upstreams cannot delay `/hls`.
+    fn spawn_copy_verification(
+        &self,
+        candidate_indices: Vec<usize>,
+        required: usize,
+        state_dir: PathBuf,
+    ) {
+        if self
+            .copy_verify_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let actor_id = self.actor_id.clone();
+        let candidates = self.channel.candidates.clone();
+        let verify_dir = self.producer_config.runtime_dir.join("copy-verify");
+        let ffprobe_path = self.producer_config.ffprobe_path.clone();
+        let output_fingerprint = self.output_fingerprint.clone();
+        let total_budget =
+            Duration::from_secs_f64(self.settings.upstream_read_timeout_seconds.clamp(2.0, 5.0));
+        let inflight = Arc::clone(&self.copy_verify_inflight);
+        tokio::spawn(async move {
+            verify_copy_group_background(
+                actor_id,
+                candidates,
+                candidate_indices,
+                required,
+                state_dir,
+                verify_dir,
+                ffprobe_path,
+                output_fingerprint,
+                total_budget,
+                inflight,
+            )
+            .await;
+        });
     }
 
     /// Classifies an `upstream_http` ffmpeg failure with one independent
@@ -1047,137 +1108,6 @@ impl ChannelActor {
             }
             None => ErrorClass::UpstreamHttp,
         }
-    }
-
-    /// Actually verifies the metadata-prefiltered copy group before a session
-    /// is allowed to claim `copy` in explicit-verification (`auto`) mode.
-    ///
-    /// At least two candidates must yield a real first TS segment that:
-    /// - passes lightweight H.264/SPS/PPS/IDR validation and has an audio
-    ///   stream (copy re-encodes it to AAC-LC);
-    /// - probes as H.264 8-bit 4:2:0 with compatible stream parameters.
-    ///
-    /// Returns `None` when fewer than the required number can be verified;
-    /// callers then conservatively run the session in `normalize` mode.
-    /// Verification uses one-shot HTTP fetch + ffprobe (no persistent
-    /// producer), so failover still reuses the channel's existing budget slot.
-    async fn verify_copy_group_actual(&mut self, candidate_indices: &[usize]) -> Option<CopyGroup> {
-        let required = self.settings.copy_min_verified_candidates.max(2);
-        let total_budget =
-            Duration::from_secs_f64(self.settings.upstream_read_timeout_seconds.clamp(2.0, 5.0));
-        let deadline = Instant::now() + total_budget;
-        let client = reqwest::Client::builder()
-            .timeout(total_budget)
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .build()
-            .ok()?;
-        let mut verified: Vec<(usize, CopyFingerprint)> = Vec::new();
-        for index in candidate_indices
-            .iter()
-            .copied()
-            .take(COPY_VERIFY_MAX_CANDIDATES)
-        {
-            if Instant::now() >= deadline {
-                break;
-            }
-            if self
-                .backoffs
-                .get(index)
-                .is_some_and(|backoff| backoff.is_frozen(Instant::now()))
-            {
-                continue;
-            }
-            let Some(candidate) = self.channel.candidates.get(index).cloned() else {
-                continue;
-            };
-            if let Some(fingerprint) = self
-                .verify_copy_candidate(&client, &candidate, deadline)
-                .await
-            {
-                verified.push((index, fingerprint));
-            }
-        }
-        if verified.len() < required {
-            return None;
-        }
-        let mut best: Option<(Vec<usize>, CopyFingerprint)> = None;
-        for (_, anchor) in &verified {
-            let mut indices: Vec<usize> = verified
-                .iter()
-                .filter(|(_, fingerprint)| anchor.compatible_with(fingerprint))
-                .map(|(index, _)| *index)
-                .collect();
-            indices.sort_unstable();
-            if indices.len() >= required
-                && best
-                    .as_ref()
-                    .is_none_or(|(current, _)| indices.len() > current.len())
-            {
-                best = Some((indices, anchor.clone()));
-            }
-        }
-        best.map(|(candidate_indices, fingerprint)| CopyGroup {
-            candidate_indices,
-            fingerprint,
-        })
-    }
-
-    async fn verify_copy_candidate(
-        &self,
-        client: &reqwest::Client,
-        candidate: &crate::domain::source::CandidateSource,
-        deadline: Instant,
-    ) -> Option<CopyFingerprint> {
-        let segment = fetch_copy_verify_segment(client, candidate, deadline).await?;
-        let requirements = TsRequirements {
-            require_h264: true,
-            require_sps_pps: true,
-            require_first_frame_idr: true,
-            require_audio_aac_lc: false,
-            ..TsRequirements::default()
-        };
-        let report = validate_ts_bytes(&segment, &requirements).ok()?;
-        // Copy re-encodes the source audio to AAC-LC; a source without an
-        // audio stream cannot produce a compliant copy output.
-        report.audio_pid?;
-        let verify_dir = self.producer_config.runtime_dir.join("copy-verify");
-        tokio::fs::create_dir_all(&verify_dir).await.ok()?;
-        let counter = COPY_VERIFY_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = verify_dir.join(format!("{}-{counter}.ts", std::process::id()));
-        if tokio::fs::write(&path, &segment).await.is_err() {
-            return None;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            let _ = tokio::fs::remove_file(&path).await;
-            return None;
-        }
-        let probe_timeout = remaining
-            .min(Duration::from_secs(2))
-            .max(Duration::from_millis(300));
-        let probe_result =
-            probe_segment(&self.producer_config.ffprobe_path, &path, probe_timeout).await;
-        let _ = tokio::fs::remove_file(&path).await;
-        let probe = probe_result.ok()?;
-        if probe.video_codec.as_deref() != Some("h264") || probe.audio_codec.is_none() {
-            return None;
-        }
-        if probe.pix_fmt.as_deref().is_some_and(|pix_fmt| {
-            let lower = pix_fmt.to_ascii_lowercase();
-            !lower.starts_with("yuv420p") || lower.contains("10") || lower.contains("12")
-        }) {
-            return None;
-        }
-        if probe.bit_depth.is_some_and(|depth| depth != 8) {
-            return None;
-        }
-        let mut fingerprint = probe.copy_fingerprint();
-        // Copy always re-encodes audio to the configured AAC-LC output.
-        fingerprint.audio_codec = Some("aac_low".to_string());
-        fingerprint.audio_sample_rate = Some(self.output_fingerprint.audio_sample_rate);
-        fingerprint.audio_channels = Some(self.output_fingerprint.audio_channels);
-        fingerprint.audio_bitrate_kbps = Some(self.output_fingerprint.audio_bitrate_kbps);
-        Some(fingerprint)
     }
 
     fn apply_channel_update(&mut self, channel: ChannelDefinition) {
@@ -2714,7 +2644,7 @@ impl ChannelActor {
             match self.budget.clone().try_acquire_owned() {
                 Ok(permit) => {
                     self.permit = Some(permit);
-                    self.prepare_session_plan().await;
+                    self.prepare_session_plan();
                     let idx = self.choose_failed_idle_candidate();
                     self.begin_session(now, true);
                     self.spawn_producer_for(idx, now, ProducerStart::SessionStart)
@@ -3178,6 +3108,239 @@ fn merge_copy_fingerprints(report: &CopyFingerprint, probe: &CopyFingerprint) ->
         audio_bitrate_kbps: probe.audio_bitrate_kbps.or(report.audio_bitrate_kbps),
         video_bitrate_kbps: probe.video_bitrate_kbps.or(report.video_bitrate_kbps),
     }
+}
+
+struct CopyVerifyInflightGuard(Arc<AtomicBool>);
+
+impl Drop for CopyVerifyInflightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Selects a cached actual-fingerprint copy group for the current candidate
+/// pool. Only candidates from the metadata-prefiltered group that also have a
+/// complete, compatible cached actual fingerprint are eligible.
+fn cached_copy_group(
+    candidates: &[CandidateSource],
+    metadata_indices: &[usize],
+    cache: &CopyVerifyCache,
+    required: usize,
+) -> Option<(CopyGroup, Vec<usize>)> {
+    let mut verified: Vec<(usize, CopyFingerprint)> = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for &index in metadata_indices {
+        let Some(candidate) = candidates.get(index) else {
+            continue;
+        };
+        if !seen_ids.insert(candidate.id.as_str()) {
+            continue;
+        }
+        let Some(entry) = cache
+            .candidates
+            .iter()
+            .find(|entry| entry.candidate_id == candidate.id)
+        else {
+            continue;
+        };
+        if copy_fingerprint_is_verified(&entry.fingerprint) {
+            verified.push((index, entry.fingerprint.clone()));
+        }
+    }
+    if verified.len() < required {
+        return None;
+    }
+    let mut best: Option<(Vec<usize>, CopyFingerprint)> = None;
+    for (_, anchor) in &verified {
+        let mut indices: Vec<usize> = verified
+            .iter()
+            .filter(|(_, fingerprint)| anchor.compatible_with(fingerprint))
+            .map(|(index, _)| *index)
+            .collect();
+        indices.sort_unstable();
+        if indices.len() >= required
+            && best
+                .as_ref()
+                .is_none_or(|(current, _)| indices.len() > current.len())
+        {
+            best = Some((indices, anchor.clone()));
+        }
+    }
+    best.map(|(candidate_indices, fingerprint)| {
+        let group = CopyGroup {
+            candidate_indices: candidate_indices.clone(),
+            fingerprint,
+        };
+        (group, candidate_indices)
+    })
+}
+
+/// True when an actual fingerprint has enough complete, copy-safe parameters
+/// to be trusted from the persistent cache. Missing video geometry/frame rate
+/// or audio parameters conservatively fall back to normalization.
+fn copy_fingerprint_is_verified(fingerprint: &CopyFingerprint) -> bool {
+    if !fingerprint.video_codec.eq_ignore_ascii_case("h264") {
+        return false;
+    }
+    let Some(width) = fingerprint.width else {
+        return false;
+    };
+    let Some(height) = fingerprint.height else {
+        return false;
+    };
+    if width == 0 || height == 0 || fingerprint.fps.is_none() {
+        return false;
+    }
+    let Some(pix_fmt) = fingerprint.pix_fmt.as_deref() else {
+        return false;
+    };
+    let pix_fmt = pix_fmt.to_ascii_lowercase();
+    if !pix_fmt.starts_with("yuv420p")
+        || pix_fmt.contains("10")
+        || pix_fmt.contains("12")
+        || fingerprint.bit_depth != Some(8)
+    {
+        return false;
+    }
+    fingerprint.audio_codec.as_deref() == Some("aac_low")
+        && fingerprint.audio_sample_rate.is_some()
+        && fingerprint.audio_channels.is_some()
+        && fingerprint.audio_bitrate_kbps.is_some()
+}
+
+/// Runs bounded copy verification off the actor mailbox. Candidate fetches are
+/// launched concurrently under one shared deadline so a slow/invalid candidate
+/// cannot starve healthy candidates or delay a playback request.
+#[allow(clippy::too_many_arguments)]
+async fn verify_copy_group_background(
+    actor_id: String,
+    candidates: Vec<CandidateSource>,
+    candidate_indices: Vec<usize>,
+    required: usize,
+    state_dir: PathBuf,
+    verify_dir: PathBuf,
+    ffprobe_path: PathBuf,
+    output_fingerprint: OutputFingerprint,
+    total_budget: Duration,
+    inflight: Arc<AtomicBool>,
+) {
+    let _guard = CopyVerifyInflightGuard(inflight);
+    let deadline = Instant::now() + total_budget;
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(total_budget)
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+    else {
+        return;
+    };
+
+    let mut handles = Vec::new();
+    for index in candidate_indices
+        .into_iter()
+        .take(COPY_VERIFY_MAX_CANDIDATES)
+    {
+        let Some(candidate) = candidates.get(index).cloned() else {
+            continue;
+        };
+        let client = client.clone();
+        let verify_dir = verify_dir.clone();
+        let ffprobe_path = ffprobe_path.clone();
+        let output_fingerprint = output_fingerprint.clone();
+        handles.push(tokio::spawn(async move {
+            let fingerprint = verify_copy_candidate(
+                &client,
+                &candidate,
+                deadline,
+                &ffprobe_path,
+                &verify_dir,
+                &output_fingerprint,
+            )
+            .await?;
+            Some((index, candidate.id, fingerprint))
+        }));
+    }
+
+    let mut entries = Vec::new();
+    for handle in handles {
+        if let Ok(Some((_index, candidate_id, fingerprint))) = handle.await {
+            entries.push(CachedCopyCandidate {
+                candidate_id,
+                fingerprint,
+            });
+        }
+    }
+    entries.sort_by(|left, right| left.candidate_id.cmp(&right.candidate_id));
+    entries.dedup_by(|left, right| left.candidate_id == right.candidate_id);
+    if entries.len() < required {
+        return;
+    }
+    let verified = entries.len();
+    match store_copy_verify_cache(&state_dir, &actor_id, entries) {
+        Ok(()) => info!(
+            actor_id = %actor_id,
+            verified,
+            budget_ms = total_budget.as_millis(),
+            "persisted background copy fingerprint verification"
+        ),
+        Err(error) => warn!(
+            actor_id = %actor_id,
+            verified,
+            %error,
+            "failed to persist background copy fingerprint verification"
+        ),
+    }
+}
+
+async fn verify_copy_candidate(
+    client: &reqwest::Client,
+    candidate: &CandidateSource,
+    deadline: Instant,
+    ffprobe_path: &std::path::Path,
+    verify_dir: &std::path::Path,
+    output_fingerprint: &OutputFingerprint,
+) -> Option<CopyFingerprint> {
+    let segment = fetch_copy_verify_segment(client, candidate, deadline).await?;
+    let requirements = TsRequirements {
+        require_h264: true,
+        require_sps_pps: true,
+        require_first_frame_idr: true,
+        require_audio_aac_lc: false,
+        ..TsRequirements::default()
+    };
+    let report = validate_ts_bytes(&segment, &requirements).ok()?;
+    // Copy re-encodes the source audio to AAC-LC; a source without an audio
+    // stream cannot produce a compliant copy output.
+    report.audio_pid?;
+
+    tokio::fs::create_dir_all(verify_dir).await.ok()?;
+    let counter = COPY_VERIFY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = verify_dir.join(format!("{}-{counter}.ts", std::process::id()));
+    if tokio::fs::write(&path, &segment).await.is_err() {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    // `probe_segment` enforces a 500ms minimum timeout internally; refuse to
+    // start a probe that could exceed this task's total budget.
+    if remaining < Duration::from_millis(500) {
+        let _ = tokio::fs::remove_file(&path).await;
+        return None;
+    }
+    let probe_timeout = remaining.min(Duration::from_secs(2));
+    let probe_result = probe_segment(ffprobe_path, &path, probe_timeout).await;
+    let _ = tokio::fs::remove_file(&path).await;
+    let probe = probe_result.ok()?;
+    if probe.video_codec.as_deref() != Some("h264") || probe.audio_codec.is_none() {
+        return None;
+    }
+
+    let mut fingerprint =
+        merge_copy_fingerprints(&report.copy_fingerprint(), &probe.copy_fingerprint());
+    // Copy always re-encodes audio to the configured AAC-LC output.
+    fingerprint.audio_codec = Some("aac_low".to_string());
+    fingerprint.audio_sample_rate = Some(output_fingerprint.audio_sample_rate);
+    fingerprint.audio_channels = Some(output_fingerprint.audio_channels);
+    fingerprint.audio_bitrate_kbps = Some(output_fingerprint.audio_bitrate_kbps);
+    copy_fingerprint_is_verified(&fingerprint).then_some(fingerprint)
 }
 
 /// Adaptive channel-level reconnect grace:

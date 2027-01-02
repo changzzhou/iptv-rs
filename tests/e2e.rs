@@ -19,6 +19,7 @@ use iptv_rs::compat::ids::stable_result_id;
 use iptv_rs::config::{Settings, TranscodeMode};
 use iptv_rs::domain::channel::{ChannelDefinition, ChannelKey};
 use iptv_rs::domain::source::{CandidateSource, SourceMetadata, SourceOrigin};
+use iptv_rs::hls::copy_cache::load_copy_verify_cache;
 use m3u8_rs::{MediaPlaylist, Playlist};
 use serde_json::Value;
 use tempfile::tempdir;
@@ -933,18 +934,78 @@ async fn e2e_auto_mode_copies_uniform_channels_and_normalizes_missing_metadata()
         )],
     );
 
+    let copy_key = copy_channel_key("自动策略", "参数一致");
+    let normalize_key = copy_channel_key("自动策略", "参数缺失");
     let output_dir = directory.path().join("output");
     std::fs::create_dir_all(&output_dir).expect("output dir");
     let mut settings = base_settings(&output_dir, TranscodeMode::Auto);
     settings.holdback_seconds = 0.5;
     settings.max_streams = 2;
-    settings.idle_seconds = 10.0;
+    settings.idle_seconds = 3.0;
+    let state_dir = settings.effective_runtime_dir().join("state");
     let app = RunningApp::start(
         settings,
         Catalog::from_channels(vec![copy_channel, normalize_channel]),
     )
     .await;
     let client = reqwest::Client::new();
+
+    // No fresh actual-fingerprint cache exists yet: the first auto session
+    // must normalize immediately and verify copy candidates in the background.
+    let copy_response = wait_for_playlist_200(
+        &client,
+        &format!("{}/hls/{}.m3u8", app.base_url, copy_ids[0]),
+        Duration::from_secs(25),
+    )
+    .await;
+    assert_eq!(copy_response.status().as_u16(), StatusCode::OK.as_u16());
+    let _ = copy_response
+        .bytes()
+        .await
+        .expect("first auto playlist bytes");
+    let runtime = runtime_json(&client, &app.base_url).await;
+    let first_snapshot = &runtime["channels"][&copy_key];
+    assert_eq!(
+        first_snapshot["profile"], "normalize",
+        "auto copy must normalize before actual verification completes: {first_snapshot}"
+    );
+    assert!(
+        matches!(
+            first_snapshot["encoder"].as_str(),
+            Some("h264_qsv" | "libx264")
+        ),
+        "unexpected first-session encoder: {first_snapshot}"
+    );
+
+    // The background task must persist at least two verified candidates.
+    let cache_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Some(cache) = load_copy_verify_cache(&state_dir, &copy_key)
+            && cache.candidates.len() >= 2
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < cache_deadline,
+            "background copy verification never populated the cache"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Wait for the first session to end so the next request opens a new
+    // session that can consume the persisted cache.
+    let idle_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let runtime = runtime_json(&client, &app.base_url).await;
+        if runtime["channels"][&copy_key]["state"] == "idle" {
+            break;
+        }
+        assert!(
+            Instant::now() < idle_deadline,
+            "first auto session did not become idle: {runtime}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     let copy_response = wait_for_playlist_200(
         &client,
@@ -956,12 +1017,19 @@ async fn e2e_auto_mode_copies_uniform_channels_and_normalizes_missing_metadata()
     let _ = copy_response
         .bytes()
         .await
-        .expect("auto copy playlist bytes");
+        .expect("cached auto copy playlist bytes");
     let runtime = runtime_json(&client, &app.base_url).await;
-    let copy_snapshot = &runtime["channels"][copy_channel_key("自动策略", "参数一致")];
+    let copy_snapshot = &runtime["channels"][&copy_key];
     assert_eq!(copy_snapshot["profile"], "copy");
     assert_eq!(copy_snapshot["encoder"], "copy");
     assert!(copy_snapshot["hardware_decode"].is_null());
+    assert!(
+        copy_snapshot["copy_verified_candidates"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2
+    );
+    assert_eq!(copy_snapshot["copy_no_failover_override"], false);
 
     let normalize_response = wait_for_playlist_200(
         &client,
@@ -978,7 +1046,7 @@ async fn e2e_auto_mode_copies_uniform_channels_and_normalizes_missing_metadata()
         .await
         .expect("fallback normalize playlist bytes");
     let runtime = runtime_json(&client, &app.base_url).await;
-    let normalize_snapshot = &runtime["channels"][copy_channel_key("自动策略", "参数缺失")];
+    let normalize_snapshot = &runtime["channels"][&normalize_key];
     assert_eq!(normalize_snapshot["profile"], "normalize");
     assert!(
         matches!(

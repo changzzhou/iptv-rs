@@ -2,6 +2,7 @@
 //! segment storage.
 
 pub mod channel_actor;
+pub mod copy_cache;
 pub mod error;
 pub mod output_profile;
 pub mod producer;
