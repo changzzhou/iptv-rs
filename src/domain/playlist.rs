@@ -12,8 +12,15 @@ use std::time::Instant;
 pub struct PlaylistConfig {
     pub channel_key: String,
     pub segment_seconds: f64,
+    /// Steady-state hold-back once the channel has entered Playing.
     pub holdback_seconds: f64,
+    /// Startup hold-back. `None` preserves the legacy startup behavior where
+    /// `holdback_seconds` also delayed the initial publication edge.
+    pub startup_holdback_seconds: Option<f64>,
     pub startup_min_segments: usize,
+    /// Minimum visible segments before the first playlist is considered
+    /// ready. `1` preserves the legacy behavior.
+    pub startup_min_publishable_segments: usize,
     pub window_seconds: f64,
 }
 
@@ -63,12 +70,14 @@ pub struct PlaylistWriter {
     config: PlaylistConfig,
     revision: u64,
     started: bool,
+    in_steady_state: bool,
     total_received: usize,
     timeline_end_seconds: f64,
     pending: VecDeque<BufferedSegment>,
     shown: VecDeque<PublishedSegment>,
     evicted: VecDeque<EvictedSegment>,
     discontinuity_sequence: u64,
+    media_sequence_floor: u64,
     holdback_bypass: bool,
 }
 
@@ -79,14 +88,50 @@ impl PlaylistWriter {
             config,
             revision: 0,
             started: false,
+            in_steady_state: false,
             total_received: 0,
             timeline_end_seconds: 0.0,
             pending: VecDeque::new(),
             shown: VecDeque::new(),
             evicted: VecDeque::new(),
             discontinuity_sequence: 0,
+            media_sequence_floor: 0,
             holdback_bypass: false,
         }
+    }
+
+    /// Restores persisted sequence high-water marks so a restarted writer
+    /// never emits a media or discontinuity sequence below a persisted value.
+    pub fn restore_sequences(&mut self, media_sequence_floor: u64, discontinuity_sequence: u64) {
+        self.media_sequence_floor = self.media_sequence_floor.max(media_sequence_floor);
+        self.discontinuity_sequence = self.discontinuity_sequence.max(discontinuity_sequence);
+    }
+
+    /// Switches the publication edge from the startup hold-back to the steady
+    /// state hold-back (2 target segments in the Gate A profile).
+    pub fn enter_steady_state(&mut self) {
+        self.in_steady_state = true;
+    }
+
+    /// Returns the effective hold-back currently in use.
+    pub fn effective_holdback_seconds(&self) -> f64 {
+        if self.in_steady_state {
+            self.config.holdback_seconds
+        } else {
+            self.config
+                .startup_holdback_seconds
+                .unwrap_or(self.config.holdback_seconds)
+        }
+    }
+
+    /// Returns the current discontinuity sequence high-water mark.
+    pub fn discontinuity_sequence(&self) -> u64 {
+        self.discontinuity_sequence
+    }
+
+    /// Returns the number of segments currently visible in the playlist.
+    pub fn shown_len(&self) -> usize {
+        self.shown.len()
     }
 
     /// Adds one completed segment. The caller allocates a monotonic sequence
@@ -123,28 +168,35 @@ impl PlaylistWriter {
     /// current playlist snapshot.
     pub fn poll(&mut self, now: Instant) -> PlaylistRender {
         let before = self.revision;
+        let holdback = self.effective_holdback_seconds();
 
         if !self.started && self.total_received >= self.config.startup_min_segments {
             self.started = true;
-            let holdback_segments = if self.config.segment_seconds > 0.0 {
-                (self.config.holdback_seconds / self.config.segment_seconds).round() as usize
+            if holdback <= 0.0 {
+                while !self.pending.is_empty() {
+                    self.release_one(now);
+                }
             } else {
-                0
-            };
-            let initial_release = self
-                .config
-                .startup_min_segments
-                .saturating_sub(holdback_segments)
-                .max(1)
-                .min(self.pending.len());
-            for _ in 0..initial_release {
-                self.release_one(now);
+                let holdback_segments = if self.config.segment_seconds > 0.0 {
+                    (holdback / self.config.segment_seconds).round() as usize
+                } else {
+                    0
+                };
+                let initial_release = self
+                    .config
+                    .startup_min_segments
+                    .saturating_sub(holdback_segments)
+                    .max(1)
+                    .min(self.pending.len());
+                for _ in 0..initial_release {
+                    self.release_one(now);
+                }
             }
         }
 
         if self.started {
             while let Some(segment) = self.pending.front() {
-                if !self.eligible_for_publication(segment, now) {
+                if !self.eligible_for_publication(segment, now, holdback) {
                     break;
                 }
                 self.release_one(now);
@@ -185,15 +237,19 @@ impl PlaylistWriter {
     }
 
     /// Returns true once the startup threshold has been reached and at least
-    /// one segment has been published.
+    /// `startup_min_publishable_segments` segments are visible.
     pub fn is_ready(&self) -> bool {
-        self.started && !self.shown.is_empty()
+        self.started && self.shown.len() >= self.config.startup_min_publishable_segments.max(1)
     }
 
-    /// Returns the next expected media sequence (the first shown sequence, or
-    /// one past the last received segment when nothing has been shown).
+    /// Returns the first visible media sequence, never below the persisted
+    /// sequence floor.
     pub fn first_media_sequence(&self) -> u64 {
-        self.shown.front().map_or(0, |segment| segment.seq)
+        self.shown
+            .front()
+            .map_or(self.media_sequence_floor, |segment| {
+                segment.seq.max(self.media_sequence_floor)
+            })
     }
 
     /// Renders a complete RFC 8216 media playlist for the supplied channel key.
@@ -239,18 +295,23 @@ impl PlaylistWriter {
         }
     }
 
-    fn eligible_for_publication(&self, segment: &BufferedSegment, now: Instant) -> bool {
-        if self.holdback_bypass || self.config.holdback_seconds <= 0.0 {
+    fn eligible_for_publication(
+        &self,
+        segment: &BufferedSegment,
+        now: Instant,
+        holdback_seconds: f64,
+    ) -> bool {
+        if self.holdback_bypass || holdback_seconds <= 0.0 {
             return true;
         }
         const EPSILON: f64 = 1e-6;
-        let media_eligible = self.timeline_end_seconds - segment.media_end_seconds + EPSILON
-            >= self.config.holdback_seconds;
+        let media_eligible =
+            self.timeline_end_seconds - segment.media_end_seconds + EPSILON >= holdback_seconds;
         let age_eligible = now
             .saturating_duration_since(segment.completed_at)
             .as_secs_f64()
             + EPSILON
-            >= self.config.holdback_seconds;
+            >= holdback_seconds;
         media_eligible || age_eligible
     }
 
@@ -297,7 +358,9 @@ mod tests {
             channel_key: KEY.to_string(),
             segment_seconds: 3.0,
             holdback_seconds: 6.0,
+            startup_holdback_seconds: None,
             startup_min_segments: 4,
+            startup_min_publishable_segments: 1,
             window_seconds: 60.0,
         }
     }
@@ -484,5 +547,72 @@ mod tests {
         assert!(writer.holdback_bypassed());
         assert_eq!(switched.shown.last().map(|segment| segment.seq), Some(4));
         assert_eq!(switched.body.matches("#EXT-X-DISCONTINUITY\n").count(), 1);
+    }
+
+    #[test]
+    fn startup_holdback_zero_publishes_two_validated_segments_then_steady_holdback() {
+        let now = Instant::now();
+        let mut writer = PlaylistWriter::new(PlaylistConfig {
+            channel_key: KEY.to_string(),
+            segment_seconds: 2.0,
+            holdback_seconds: 4.0,
+            startup_holdback_seconds: Some(0.0),
+            startup_min_segments: 2,
+            startup_min_publishable_segments: 2,
+            window_seconds: 60.0,
+        });
+        writer.push_segment(0, 2.0, now, 0, false);
+        let first = writer.poll(now);
+        assert!(!first.ready, "one segment must not publish the first playlist");
+        assert!(first.shown.is_empty());
+
+        writer.push_segment(1, 2.0, now + Duration::from_secs(2), 0, false);
+        let ready = writer.poll(now + Duration::from_secs(2));
+        assert!(ready.ready);
+        assert_eq!(ready.shown.len(), 2, "startup hold-back 0 shows both");
+
+        // Enter steady state: 2 target segments (4s) of hold-back.
+        writer.enter_steady_state();
+        writer.push_segment(2, 2.0, now + Duration::from_secs(4), 0, false);
+        let held = writer.poll(now + Duration::from_secs(4));
+        assert_eq!(
+            held.shown.last().map(|segment| segment.seq),
+            Some(1),
+            "new segment must be held back in steady state"
+        );
+        writer.push_segment(3, 2.0, now + Duration::from_secs(6), 0, false);
+        let still_held = writer.poll(now + Duration::from_secs(6));
+        assert_eq!(
+            still_held.shown.last().map(|segment| segment.seq),
+            Some(1),
+            "2 target segments of hold-back means 2 complete segments after the release edge"
+        );
+        writer.push_segment(4, 2.0, now + Duration::from_secs(8), 0, false);
+        let released = writer.poll(now + Duration::from_secs(8));
+        assert_eq!(released.shown.last().map(|segment| segment.seq), Some(2));
+    }
+
+    #[test]
+    fn restore_sequences_never_regresses_media_or_discontinuity_sequence() {
+        let now = Instant::now();
+        let mut writer = PlaylistWriter::new(PlaylistConfig {
+            channel_key: KEY.to_string(),
+            segment_seconds: 2.0,
+            holdback_seconds: 0.0,
+            startup_holdback_seconds: Some(0.0),
+            startup_min_segments: 2,
+            startup_min_publishable_segments: 2,
+            window_seconds: 6.0,
+        });
+        writer.restore_sequences(128, 3);
+        assert_eq!(writer.first_media_sequence(), 128);
+        assert_eq!(writer.discontinuity_sequence(), 3);
+
+        writer.push_segment(128, 2.0, now, 0, true);
+        writer.push_segment(129, 2.0, now + Duration::from_secs(2), 0, false);
+        let render = writer.poll(now + Duration::from_secs(2));
+        assert_eq!(render.media_sequence, 128);
+        assert!(render.discontinuity_sequence >= 3);
+        assert_eq!(render.body.matches("#EXT-X-DISCONTINUITY\n").count(), 1);
     }
 }

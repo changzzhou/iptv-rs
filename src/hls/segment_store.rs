@@ -64,6 +64,17 @@ impl SegmentStore {
             .remove(&segment_name(channel_key, sequence))
     }
 
+    /// Returns all currently indexed segments for a channel.
+    pub fn entries_for_channel(&self, channel_key: &ChannelKey) -> Vec<SegmentEntry> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|entry| &entry.channel_key == channel_key)
+            .cloned()
+            .collect()
+    }
+
     /// Removes all segments for a channel and returns their entries.
     pub fn remove_channel(&self, channel_key: &ChannelKey) -> Vec<SegmentEntry> {
         let mut inner = self

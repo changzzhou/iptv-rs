@@ -8,6 +8,7 @@ pub mod producer;
 pub mod redact;
 pub mod registry;
 pub mod segment_store;
+pub mod sequence_state;
 pub mod ts_validate;
 
 pub use channel_actor::{
@@ -15,4 +16,5 @@ pub use channel_actor::{
 };
 pub use error::{ErrorAction, ErrorClass};
 pub use output_profile::{CopyFingerprint, OutputFingerprint, VideoStrategy};
+pub use sequence_state::SequenceStateStore;
 pub use registry::Registry;
