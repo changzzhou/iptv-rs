@@ -182,7 +182,10 @@ pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
             &mut settings.failed_session_retention_seconds,
             hls.failed_session_retention_seconds,
         );
-        set_if_some(&mut settings.persist_sequence_state, hls.persist_sequence_state);
+        set_if_some(
+            &mut settings.persist_sequence_state,
+            hls.persist_sequence_state,
+        );
         set_if_some(
             &mut settings.sequence_reservation_block,
             hls.sequence_reservation_block,
@@ -198,7 +201,10 @@ pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
             settings.target_audio_codec = value;
         }
         set_if_some(&mut settings.target_audio_rate, hls.target_audio_rate);
-        set_if_some(&mut settings.target_audio_channels, hls.target_audio_channels);
+        set_if_some(
+            &mut settings.target_audio_channels,
+            hls.target_audio_channels,
+        );
         set_if_some(
             &mut settings.target_audio_bitrate_kbps,
             hls.target_audio_bitrate_kbps,
@@ -259,7 +265,10 @@ pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
             hls.failed_idle_retry_jitter_pct,
         );
         set_if_some(&mut settings.stable_reset_seconds, hls.stable_reset_seconds);
-        set_if_some(&mut settings.playlist_wait_seconds, hls.playlist_wait_seconds);
+        set_if_some(
+            &mut settings.playlist_wait_seconds,
+            hls.playlist_wait_seconds,
+        );
         if let Some(value) = hls.playlist_cache_control {
             settings.playlist_cache_control = value;
         }
@@ -267,10 +276,7 @@ pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
             settings.segment_cache_control = value;
         }
         set_if_some(&mut settings.retry_after_seconds, hls.retry_after_seconds);
-        set_if_some(
-            &mut settings.capacity_returns_503,
-            hls.capacity_returns_503,
-        );
+        set_if_some(&mut settings.capacity_returns_503, hls.capacity_returns_503);
     }
     if let Some(health) = parsed.health {
         set_if_some(
@@ -329,7 +335,9 @@ pub(super) fn apply_toml(settings: &mut Settings, path: &Path) -> Result<()> {
 }
 
 pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
-    if let Some(value) = non_empty_env("IPTV_RS_HLS_PROFILE").or_else(|| non_empty_env("HLS_PROFILE")) {
+    if let Some(value) =
+        non_empty_env("IPTV_RS_HLS_PROFILE").or_else(|| non_empty_env("HLS_PROFILE"))
+    {
         settings.hls_profile = HlsProfile::parse(&value)?;
         if settings.hls_profile == HlsProfile::Compat {
             settings.apply_compat_profile();
@@ -511,10 +519,9 @@ pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
     )?;
     env_optional_path("IPTV_RS_STATE_DIR", &mut settings.state_dir)?;
     if let Some(value) = non_empty_env("IPTV_RS_NORMALIZE_HEIGHT") {
-        settings.normalize_height = value
-            .trim()
-            .parse::<u32>()
-            .with_context(|| format!("IPTV_RS_NORMALIZE_HEIGHT must be an integer, got {value:?}"))?;
+        settings.normalize_height = value.trim().parse::<u32>().with_context(|| {
+            format!("IPTV_RS_NORMALIZE_HEIGHT must be an integer, got {value:?}")
+        })?;
     }
     if let Some(value) = non_empty_env("IPTV_RS_NORMALIZE_FPS") {
         settings.normalize_fps = value.trim().to_string();
@@ -523,22 +530,19 @@ pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
         settings.target_audio_codec = value.trim().to_string();
     }
     if let Some(value) = non_empty_env("IPTV_RS_TARGET_AUDIO_RATE") {
-        settings.target_audio_rate = value
-            .trim()
-            .parse::<u32>()
-            .with_context(|| format!("IPTV_RS_TARGET_AUDIO_RATE must be an integer, got {value:?}"))?;
+        settings.target_audio_rate = value.trim().parse::<u32>().with_context(|| {
+            format!("IPTV_RS_TARGET_AUDIO_RATE must be an integer, got {value:?}")
+        })?;
     }
     if let Some(value) = non_empty_env("IPTV_RS_TARGET_AUDIO_CHANNELS") {
-        settings.target_audio_channels = value
-            .trim()
-            .parse::<u8>()
-            .with_context(|| format!("IPTV_RS_TARGET_AUDIO_CHANNELS must be an integer, got {value:?}"))?;
+        settings.target_audio_channels = value.trim().parse::<u8>().with_context(|| {
+            format!("IPTV_RS_TARGET_AUDIO_CHANNELS must be an integer, got {value:?}")
+        })?;
     }
     if let Some(value) = non_empty_env("IPTV_RS_TARGET_AUDIO_BITRATE_KBPS") {
-        settings.target_audio_bitrate_kbps = value
-            .trim()
-            .parse::<u32>()
-            .with_context(|| format!("IPTV_RS_TARGET_AUDIO_BITRATE_KBPS must be an integer, got {value:?}"))?;
+        settings.target_audio_bitrate_kbps = value.trim().parse::<u32>().with_context(|| {
+            format!("IPTV_RS_TARGET_AUDIO_BITRATE_KBPS must be an integer, got {value:?}")
+        })?;
     }
     env_bool(
         "IPTV_RS_COPY_VALIDATE_FIRST_SEGMENT",
@@ -586,10 +590,9 @@ pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
         &mut settings.same_source_retries,
     )?;
     if let Some(value) = non_empty_env("IPTV_RS_RETRY_BACKOFF_INITIAL_MS") {
-        settings.retry_backoff_initial_ms = value
-            .trim()
-            .parse::<u64>()
-            .with_context(|| format!("IPTV_RS_RETRY_BACKOFF_INITIAL_MS must be an integer, got {value:?}"))?;
+        settings.retry_backoff_initial_ms = value.trim().parse::<u64>().with_context(|| {
+            format!("IPTV_RS_RETRY_BACKOFF_INITIAL_MS must be an integer, got {value:?}")
+        })?;
     }
     env_f64(
         "IPTV_RS_RETRY_BACKOFF_MULTIPLIER",
@@ -597,10 +600,9 @@ pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
         &mut settings.retry_backoff_multiplier,
     )?;
     if let Some(value) = non_empty_env("IPTV_RS_RETRY_BACKOFF_MAX_MS") {
-        settings.retry_backoff_max_ms = value
-            .trim()
-            .parse::<u64>()
-            .with_context(|| format!("IPTV_RS_RETRY_BACKOFF_MAX_MS must be an integer, got {value:?}"))?;
+        settings.retry_backoff_max_ms = value.trim().parse::<u64>().with_context(|| {
+            format!("IPTV_RS_RETRY_BACKOFF_MAX_MS must be an integer, got {value:?}")
+        })?;
     }
     env_f64(
         "IPTV_RS_RETRY_JITTER_PCT",
@@ -639,10 +641,9 @@ pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
         settings.segment_cache_control = value.trim().to_string();
     }
     if let Some(value) = non_empty_env("IPTV_RS_RETRY_AFTER_SECONDS") {
-        settings.retry_after_seconds = value
-            .trim()
-            .parse::<u64>()
-            .with_context(|| format!("IPTV_RS_RETRY_AFTER_SECONDS must be an integer, got {value:?}"))?;
+        settings.retry_after_seconds = value.trim().parse::<u64>().with_context(|| {
+            format!("IPTV_RS_RETRY_AFTER_SECONDS must be an integer, got {value:?}")
+        })?;
     }
     env_bool(
         "IPTV_RS_CAPACITY_RETURNS_503",
@@ -660,22 +661,19 @@ pub(super) fn apply_env(settings: &mut Settings) -> Result<()> {
         &mut settings.upstream_read_timeout_seconds,
     )?;
     if let Some(value) = non_empty_env("IPTV_RS_FFMPEG_RW_TIMEOUT_MS") {
-        settings.ffmpeg_rw_timeout_ms = value
-            .trim()
-            .parse::<u64>()
-            .with_context(|| format!("IPTV_RS_FFMPEG_RW_TIMEOUT_MS must be an integer, got {value:?}"))?;
+        settings.ffmpeg_rw_timeout_ms = value.trim().parse::<u64>().with_context(|| {
+            format!("IPTV_RS_FFMPEG_RW_TIMEOUT_MS must be an integer, got {value:?}")
+        })?;
     }
     if let Some(value) = non_empty_env("IPTV_RS_FFMPEG_PROBESIZE_BYTES") {
-        settings.ffmpeg_probesize_bytes = value
-            .trim()
-            .parse::<u64>()
-            .with_context(|| format!("IPTV_RS_FFMPEG_PROBESIZE_BYTES must be an integer, got {value:?}"))?;
+        settings.ffmpeg_probesize_bytes = value.trim().parse::<u64>().with_context(|| {
+            format!("IPTV_RS_FFMPEG_PROBESIZE_BYTES must be an integer, got {value:?}")
+        })?;
     }
     if let Some(value) = non_empty_env("IPTV_RS_FFMPEG_ANALYZEDURATION_US") {
-        settings.ffmpeg_analyzeduration_us = value
-            .trim()
-            .parse::<u64>()
-            .with_context(|| format!("IPTV_RS_FFMPEG_ANALYZEDURATION_US must be an integer, got {value:?}"))?;
+        settings.ffmpeg_analyzeduration_us = value.trim().parse::<u64>().with_context(|| {
+            format!("IPTV_RS_FFMPEG_ANALYZEDURATION_US must be an integer, got {value:?}")
+        })?;
     }
     env_usize(
         "IPTV_RS_ERROR_LOG_TAIL_LINES",

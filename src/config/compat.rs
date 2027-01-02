@@ -112,8 +112,7 @@ pub(super) fn apply_ini(settings: &mut Settings, path: &Path) -> Result<()> {
         settings.normalize_fps = value.trim().to_string();
     }
     if let Some(value) = values.get("copy_min_verified_candidates") {
-        settings.copy_min_verified_candidates =
-            parse_usize(value, "copy_min_verified_candidates")?;
+        settings.copy_min_verified_candidates = parse_usize(value, "copy_min_verified_candidates")?;
     }
     if let Some(value) = values.get("copy_max_segment_seconds") {
         settings.copy_max_segment_seconds = parse_f64(value, "copy_max_segment_seconds")?;

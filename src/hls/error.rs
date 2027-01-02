@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorClass {
     /// The independent HTTP probe observed a concrete upstream status code.
-    Http { status: u16 },
+    Http {
+        status: u16,
+    },
     /// ffmpeg reported an upstream HTTP error but the status is not guessed
     /// from stderr; a probe is needed to learn the real status.
     UpstreamHttp,
@@ -315,9 +317,7 @@ impl RetryPolicy {
     /// Calculates the jittered delay in milliseconds for `attempt`.
     pub fn delay_ms(&self, attempt: u32) -> u64 {
         let sample = pseudo_random_unit(
-            u64::from(attempt)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ unix_nanos(),
+            u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ unix_nanos(),
         );
         self.delay_ms_with_sample(attempt, sample)
     }
@@ -380,9 +380,7 @@ impl FailedIdlePolicy {
             return Duration::ZERO;
         }
         let sample = pseudo_random_unit(
-            u64::from(attempt)
-                .wrapping_mul(0xD1B5_4A32_D192_ED03)
-                ^ unix_nanos(),
+            u64::from(attempt).wrapping_mul(0xD1B5_4A32_D192_ED03) ^ unix_nanos(),
         );
         Duration::from_secs_f64(self.delay_seconds_with_sample(attempt, sample).max(0.0))
     }
@@ -481,10 +479,7 @@ pub async fn probe_source_http(
                 if text.contains("dns") || text.contains("resolve") || text.contains("name") {
                     return HttpProbeResult::failed(ErrorClass::Dns, None);
                 }
-                if text.contains("tls")
-                    || text.contains("ssl")
-                    || text.contains("certificate")
-                {
+                if text.contains("tls") || text.contains("ssl") || text.contains("certificate") {
                     return HttpProbeResult::failed(ErrorClass::Tls, None);
                 }
                 return HttpProbeResult::failed(ErrorClass::ConnectionReset, None);
@@ -555,7 +550,9 @@ mod tests {
     #[test]
     fn stderr_classification_never_guesses_http_status() {
         assert_eq!(
-            classify_ffmpeg_line("http://example.com/live.m3u8: Server returned 503 Service Unavailable"),
+            classify_ffmpeg_line(
+                "http://example.com/live.m3u8: Server returned 503 Service Unavailable"
+            ),
             Some(ErrorClass::UpstreamHttp)
         );
         assert_eq!(
@@ -579,7 +576,10 @@ mod tests {
 
     #[test]
     fn error_action_matrix_matches_gate_a_contract() {
-        assert_eq!(ErrorClass::LocalPipeline.action(), ErrorAction::LocalFallback);
+        assert_eq!(
+            ErrorClass::LocalPipeline.action(),
+            ErrorAction::LocalFallback
+        );
         assert_eq!(ErrorClass::LocalSpawn.action(), ErrorAction::LocalFallback);
         assert_eq!(
             ErrorClass::ConnectionReset.action(),
@@ -594,10 +594,7 @@ mod tests {
             ErrorAction::SwitchSource
         );
         assert_eq!(ErrorClass::Tls.action(), ErrorAction::SwitchSource);
-        assert_eq!(
-            ErrorClass::InvalidTs.action(),
-            ErrorAction::ProbeAndSwitch
-        );
+        assert_eq!(ErrorClass::InvalidTs.action(), ErrorAction::ProbeAndSwitch);
         assert_eq!(
             ErrorClass::UnsupportedCodec.action(),
             ErrorAction::ProbeAndSwitch

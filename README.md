@@ -48,7 +48,7 @@ cargo run --release -- serve \
   --config-dir /path/to/config
 ```
 
-默认参数：`segment_seconds=3`、`holdback_seconds=6`、`startup_min_segments=4`、`playlist_window_seconds=60`、`idle_seconds=60`、`max_streams=20`。`--listen` 默认 `0.0.0.0:28001`；生产接管时由 Compose/反向代理映射到 `28000` 即可。
+默认参数（Gate A `hls_profile=tv_fast`）：`segment_seconds=2`、`holdback_seconds=4`、`startup_min_segments=2`、`startup_holdback_seconds=0`（首个 playlist 至少 2 个已校验分片可见后发布，进入 Playing 后升为 2 个目标分片的稳态 hold-back）、`playlist_window_seconds=60`、`idle_seconds=60`、`max_streams=20`、`segment_retention_seconds=30`、`failed_session_retention_seconds=60`。需要回到 Gate A 之前的默认行为（3s/6s、4 片启动、无同源快重试、30s 阻塞等待、segment `no-cache`、容量 409）时设置 `hls_profile = "compat"`（TOML/INI/env）。`--listen` 默认 `0.0.0.0:28001`；生产接管时由 Compose/反向代理映射到 `28000` 即可。
 
 `serve` 提供 `--config-dir` 时按配置运行 M4 调度器：`open_update=False` 时不调度；`update_startup=True` 启动后立即触发一次；`update_mode=interval|time`、`update_interval`（小时，按上轮结束后计时）、`update_times`（每日 `HH:MM`）和 `time_zone` 控制后续触发。没有 `--config-dir` 时不会自动更新。原有 `--update-on-start` 仍保留为“监听前强制跑一轮 full”的显式开关：
 
@@ -197,34 +197,37 @@ cargo run --release -- dump-ids --output-dir /path/to/output
 
 - 每频道一个 actor mailbox；HTTP handler 不直接启动/杀死 ffmpeg。
 - 状态：`Idle → Starting → Buffering → Playing → Switching → Stopping`，失败且无可用源时为 `FailedIdle`。
-- 每 active 源一个 ffmpeg 子进程，使用独立 attempt 目录与 `segment` muxer 输出 3s（可配）MPEG-TS；通过 ffmpeg 的 live m3u8 manifest 发现**已关闭的完整分片**。
-- 分片以原子 rename 移入 `<runtime>/hls/<channel_key>/segments/`，内存只保留索引，文件由 HTTP 以流式 body 返回。
-- `copy`：`-c:v copy -bsf:v dump_extra -c:a aac -b:a 128k -ac 2`；`--transcode-mode copy` 可显式强制。
-- `normalize`（QSV 完整硬件路径）：`-init_hw_device qsv=hw -hwaccel qsv -hwaccel_output_format qsv` 解码，`-vf vpp_qsv=framerate=25:format=nv12` 在 QSV 视频内存中做帧率/格式转换，再 `-c:v h264_qsv -g <GOP> -bf 0 -forced_idr 1 -force_key_frames expr:gte(t,n_forced*<segment>)`；不再在硬解路径保留 CPU `-r 25` 或 `hwdownload`。
-- 回退：QSV 编码 smoke 失败用 `libx264`；QSV 硬解 smoke 失败或被配置关闭时用 CPU 解码 + `h264_qsv`；单个源出现 QSV 解码错误（如 10bit）时同源重试一次 CPU 解码 + QSV 编码，之后再按候选健康切源。
-- `auto`（默认）：按频道保守选择 copy/normalize。仅当该频道**全部**候选具有已知且一致的 H.264 codec / 分辨率 / fps 元数据时走 copy，否则 normalize；缺元数据或候选不一致一律 normalize。音频在所有路径都统一为 AAC 2ch/128k。
-- `qsv_hw_decode=true`（默认）允许 Linux QSV 硬解；可用 `--no-qsv-hw-decode` 或 `IPTV_RS_QSV_HW_DECODE=false` 关闭。
-- ffmpeg stderr 不再丢到 `/dev/null`，每条写入 tracing 日志（`iptv_rs::ffmpeg`）。
+- 每 active 源一个 ffmpeg 子进程，使用独立 attempt 目录与 `segment` muxer 输出目标分片；通过 ffmpeg 的 live m3u8 manifest 发现**已关闭的完整分片**。输入带 `-rw_timeout`/`-probesize`/`-analyzeduration`，首片超时由 actor watchdog 兜底。
+- 分片必须先通过轻量 MPEG-TS 校验（188 字节对齐、sync、连续计数器、PAT/PMT、首个 H.264 帧为 IDR、SPS/PPS 在首个 IDR 前、PTS 连续且分片时长在范围内、音频为 AAC-LC），首片/切源首片再做 ffprobe + 全解码 smoke 深检；之后才以原子 rename 移入 `<runtime>/hls/<channel_key>/segments/`（文件名从 0 递增）。校验失败的 TS 不会进入 playlist。
+- 输出指纹在 session 级固定：
+  - `normalize` 默认 1280x720 / 25fps / H.264 Main@3.1 / yuv420p / 无 B 帧 / `b:v=3200k maxrate=4000k bufsize=8000k`，AAC-LC 48kHz/2ch/128k；显式 `normalize_height=1080` 覆盖为 1920x1080 / Main@4.0 / 5000k/6000k/12000k，`normalize_fps` 支持 `25`、`30000/1001` 或 `auto`。
+  - `copy`：`-c:v copy -bsf:v dump_extra`，音频统一重编码为 AAC-LC 48kHz/2ch/128k。`auto` 需要至少 `copy_min_verified_candidates=2` 个元数据一致且经实际首片校验同指纹的 H.264 候选，否则整场 normalize；显式 `transcode_mode=copy` 的单候选会在快照标记 `copy_no_failover_override=true`。
+  - 一次可见 session 内绝不混用 copy/normalize；首次对外发布前 copy 校验失败可回退 normalize，发布后 copy 候选指纹不一致只会切同指纹候选，全部失效即结束 session 等 idle 重开。
+  - 去掉每分片 `-reset_timestamps 1`：同一 producer 内 PTS 连续；切换、QSV→CPU 重建、idle/FailedIdle 恢复的首片写恰好一次 `#EXT-X-DISCONTINUITY`。QSV→CPU 只允许逻辑输出指纹一致并重新校验，实际不一致直接结束 session。
+- 回退：QSV 编码 smoke 失败用 `libx264`；QSV 硬解失败时 CPU 解码 + QSV 编码，仍失败再回退 libx264（保持同一逻辑指纹并重新校验）。
+- ffmpeg stderr 不再丢到 `/dev/null`，每条写入 tracing 日志（`iptv_rs::ffmpeg`），URL/header 先脱敏；stderr 只用于本地 pipeline/TS/codec 诊断，从不在 stderr 中猜 HTTP 状态码，HTTP 分类由独立 reqwest probe 完成。
 - 每个 producer 使用进程组启动；停止时先 `SIGTERM`，2s 后 `SIGKILL` 进程组，避免 shell/子进程泄漏。
 
-### 健康评分与切源
+### 健康评分、错误分类与恢复
 
-- 指标：分片墙钟间隔、media delivery、吞吐 goodput、stall/overdue、jitter、error rate（α=0.2 EWMA + 15s 窗口）。
-- 健康分：DESIGN §3.2 的 `delivery 40% + goodput 20% + stall 20% + jitter 10% + error 10%`。
-- 硬失败：首片超时（默认 8s）、连续无媒体/进度（默认 6s）、连续 2 次错误、明确的 403/404/5xx、或 overdue 且缓冲不足。
-- 软失败：warmup（10s）结束后 15s 窗口分数持续低于 55 两个窗口，或 delivery 低于 0.85 持续一个窗口。
-- 稳定控制：软切源冷却 30s；10 分钟最多 3 次自动切（硬失败不被软上限阻断）；失败源按 5s、15s、60s、120s…最多 24h 退避冻结。
-- 当前 M2 为 cold switch（每次只跑一个 producer）；warm standby 的接口位置保留在 `hls/channel_actor.rs` 和 DESIGN 中。
+- 指标：分片墙钟间隔、media delivery、吞吐 goodput、stall/overdue、jitter、error rate（α=0.2 EWMA + 15s 窗口），健康分权重 `delivery 40% + goodput 20% + stall 20% + jitter 10% + error 10%`。
+- 结构化 `ErrorClass`（`src/hls/error.rs`）区分 HTTP 状态、连接/读超时、DNS、TLS、连接重置、半片、非法 playlist/TS、不支持 codec、本地 pipeline/spawn 等，并映射动作矩阵：本地 pipeline/spawn 只做同源回退且**不计入源健康/退避**；临时网络/429/5xx 同源快重试（500ms/1s/2s ±20% jitter，总预算 `source_recovery_deadline_seconds=12`）；永久 HTTP/TLS 立即切源；HLS/TS/codec 先本地回退或 probe 再切源。
+- 首片 `first_segment_timeout_seconds=8` 为硬失败：直接切下一个候选，不在启动期重复等 3 次；启动期单候选失败直接换下一候选，无候选进入 `FailedIdle`。
+- 正常冷启动不先等 probe：启动 producer 后最多等 `min(2s, first_segment_timeout/3)`，仍无进度/出错才在剩余恢复预算内发起一次独立 HTTP/HLS 分类 probe。
+- 频道级共享 reconnect grace：`max(reconnect_grace_min_seconds=10, 2*目标分片时长 + reconnect_grace_startup_budget_seconds=8)`，硬上限 `reconnect_grace_max_seconds=20`（4s copy 分片至少 15s）。grace 内任何客户端（含新客户端）都拿到最后完整旧 playlist 200 且 `MEDIA-SEQUENCE` 不推进；grace 到或确认无可用源后统一 503 + `Retry-After: 2` + `Cache-Control: no-store`；新首片校验并发布后才恢复 200。状态是频道级，不按客户端区分。
+- `FailedIdle` 后台恢复：`failed_idle_retry_initial_seconds=2` 指数增长到 `failed_idle_retry_max_seconds=300` + jitter；无访问超过 `idle_seconds` 后停止后台重试回到 Idle。源失败退避（5s/15s/60s…）与 FailedIdle 恢复使用统一上限体系；失败计数只在稳定 `stable_reset_seconds=60` 或连续有效分片后清零。
+- 软切仍受 `switch_cooldown_seconds` 与 10 分钟 `max_auto_switches` 约束；Gate A 不做暖备/L1 或自动软切评分。
 
-### hold-back playlist
+### hold-back playlist、序列持久化与 HTTP 语义
 
-- 默认先攒 `startup_min_segments=4`（约 12s）后发布最旧 2 片，保持 6s 发布延迟。
-- 发布边缘同时受最新媒体时间与墙钟 age 约束：源停顿时，缓冲中的 held-back 分片会按时钟释放，避免客户端立刻断流。
-- `MEDIA-SEQUENCE` 单调递增；切源/重新建 encoder 后首片前写 `#EXT-X-DISCONTINUITY`；分片滑出窗口时递增 `EXT-X-DISCONTINUITY-SEQUENCE`。
-- 每个候选 producer 独立 reset timestamps，不把一个源的 TS 字节与另一个源直接拼成一个连续 PTS 时间轴。
-- `TARGETDURATION = ceil(max EXTINF)`，playlist 为 `#EXT-X-VERSION:3`。
-- 冷切源或检测到超过 `1.5 × segment_seconds` 的源间隔后，本次会话会关闭额外 hold-back 延迟，避免在旧缓冲耗尽后再叠加 6s 等待；idle 后重新起播会恢复 hold-back。
-- `--holdback-seconds 0` 可用于对照测试（仍会等待 `startup_min_segments`）。
+- 启动期 `startup_holdback_seconds=0`：至少 `startup_min_segments=2` 且至少 `startup_min_publishable_segments=2` 个已校验分片可见后才发布首个 playlist；进入 Playing 后 `holdback_seconds=4`（2 个目标分片）生效。
+- 发布边缘同时受最新媒体时间与墙钟 age 约束；playlist 每次变化都先写 `<runtime>/hls/<channel_key>/playlist.m3u8.tmp` 再 rename+fsync，然后原子替换内存快照。
+- 序列状态保存在独立持久化目录 `<runtime>/state/channels/<channel_key>.json`（或 `state_dir`），不在 `Registry::shutdown_all` 清理的 `<runtime>/hls` 下：每频道单写者 + `flock` 文件锁 + epoch；每次发布前原子写入并 fsync `next_media_seq_reserved`（按 `sequence_reservation_block=128` 预留块）与 `discontinuity_sequence_high_water`（write-ahead），崩溃后丢弃未用预留、只前进不回退；状态写失败时停止发布新分片并保住旧 playlist/旧 TS，每 5s 重试持久化。
+- `MEDIA-SEQUENCE` 单调递增；切换、重建 producer 或新 session 首片前写 `#EXT-X-DISCONTINUITY`；旧 discontinuity 滑出窗口时递增 `EXT-X-DISCONTINUITY-SEQUENCE`；跨进程重启按已持久化高水位继续。
+- 分片窗口淘汰后仍保留 `segment_retention_seconds=30`；失败/切换期间保留 `failed_session_retention_seconds=60`，避免 retention 边界 404；切换期间旧窗口继续可读。
+- HTTP：playlist 返回 `application/vnd.apple.mpegurl; charset=utf-8`、`Cache-Control: no-cache, max-age=0, must-revalidate`、`Pragma: no-cache` 和显式 `Content-Length`；segment 返回 `video/mp2t`、`Cache-Control: public, max-age=60, immutable`、`Accept-Ranges: bytes`，支持 HEAD、Range/206/416；容量耗尽、无可用源或等待超时返回 503 + `Retry-After: 2` + `Cache-Control: no-store`。首次 playlist 请求最多等待 `playlist_wait_seconds=1.5`，不阻塞 30s。
+- 脱敏：`/api/runtime`、`recent_switches`、错误响应和日志中的 URL 一律去掉 userinfo/query/fragment（`ActiveSourceSnapshot.url` 保留为脱敏展示并新增 `url_display`/`url_hash`），header 值不输出；原始凭证输出属于 Gate A 回归测试覆盖项。原始 secret 仍由候选 `headers`/URL 提供，后续由 data worker 的 secret store 接口替换。
+- 运行快照新增 `last_error_class`、`reconnect_attempt`、`next_retry_at`/`next_retry_in_seconds`、`startup_started_at`/`startup_ready_ms`/`ready_at`、`grace_remaining_ms`、`output_fingerprint`、`copy_no_failover_override`、`segments_published_total`/`segments_dropped_total`/`segments_rejected_total`、`producer_restarts_total`、`reconnect_total`、`failed_idle_total`、`recovered_total`、`sequence_persist_fail_total`、`sequence_regression_total` 与 HTTP 请求/503/Range/404 计数；原有字段保持兼容。
 
 ## 配置项
 
@@ -261,18 +264,54 @@ M3/M4 额外环境变量：`PUBLIC_URL`、`IPTV_RS_UPDATE_MODE`、`IPTV_RS_UPDAT
 
 ```toml
 [hls]
-segment_seconds = 3.0
-holdback_seconds = 6.0
-startup_min_segments = 4
+profile = "tv_fast"          # tv_fast (Gate A 默认) | compat (旧默认行为回退)
+segment_seconds = 2.0
+holdback_seconds = 4.0
+startup_min_segments = 2
+startup_min_publishable_segments = 2
+startup_holdback_seconds = 0.0
 playlist_window_seconds = 60.0
 idle_seconds = 60.0
 max_active_producers = 20
 switch_cooldown_seconds = 30.0
 max_auto_switches = 3
 auto_switch_window_seconds = 600.0
-segment_retention_seconds = 10.0
-transcode_mode = "auto" # auto | copy | normalize
-qsv_hw_decode = true     # Linux QSV 硬解开关；失败自动回退
+segment_retention_seconds = 30.0
+failed_session_retention_seconds = 60.0
+transcode_mode = "auto"      # auto | copy | normalize
+qsv_hw_decode = true         # Linux QSV 硬解开关；失败自动回退
+# normalize 输出指纹（720p 默认；1080p 显式覆盖）：1280x720/25fps/Main@3.1/3200k/4000k/8000k
+normalize_height = 720
+normalize_fps = "25"         # 25 | 30000/1001 | auto
+target_audio_codec = "aac_low"
+target_audio_rate = 48000
+target_audio_channels = 2
+target_audio_bitrate_kbps = 128
+copy_validate_first_segment = true
+copy_max_segment_seconds = 6.0
+copy_min_verified_candidates = 2
+discontinuity_on_session_start = true
+persist_sequence_state = true
+sequence_reservation_block = 128
+# state_dir = "/var/lib/iptv-rs/state"  # 默认 <runtime_dir>/state，独立于 runtime/hls
+reconnect_grace_min_seconds = 10.0
+reconnect_grace_max_seconds = 20.0
+reconnect_grace_startup_budget_seconds = 8.0
+source_recovery_deadline_seconds = 12.0
+same_source_retries = 3
+retry_backoff_initial_ms = 500
+retry_backoff_multiplier = 2.0
+retry_backoff_max_ms = 4000
+retry_jitter_pct = 20.0
+failed_idle_retry_initial_seconds = 2.0
+failed_idle_retry_max_seconds = 300.0
+failed_idle_retry_jitter_pct = 20.0
+stable_reset_seconds = 60.0
+playlist_wait_seconds = 1.5
+playlist_cache_control = "no-cache, max-age=0, must-revalidate"
+segment_cache_control = "public, max-age=60, immutable"
+retry_after_seconds = 2
+capacity_returns_503 = true
 
 [health]
 first_segment_timeout_seconds = 8.0
@@ -285,8 +324,16 @@ ffmpeg_path = "/usr/local/bin/ffmpeg"
 ffprobe_path = "/usr/local/bin/ffprobe"
 input_realtime = true
 poll_interval_ms = 100
-startup_timeout_seconds = 30.0
+startup_timeout_seconds = 20.0
+ffmpeg_rw_timeout_ms = 8000
+ffmpeg_probesize_bytes = 2097152
+ffmpeg_analyzeduration_us = 1500000
+upstream_connect_timeout_seconds = 3.0
+upstream_read_timeout_seconds = 8.0
+error_log_tail_lines = 16
 ```
+
+> `profile = "compat"` 会恢复 Gate A 之前的默认行为：`segment_seconds=3`、`holdback_seconds=6`、`startup_min_segments=4`、`startup_holdback_seconds=6`、`startup_min_publishable_segments=1`、`segment_retention_seconds=10`、`failed_session_retention_seconds=30`、`same_source_retries=0`（关闭同源快重试）、`failed_idle_retry_initial_seconds=0`（关闭 FailedIdle 后台恢复）、`playlist_wait_seconds=30`、playlist/segment `no-cache`、`capacity_returns_503=false`（容量 409）；同一配置文件中 `profile` 之后显式给出的 key 仍可覆盖。
 
 常用环境变量（均有对应 CLI 参数）：
 
@@ -314,6 +361,47 @@ IPTV_RS_INPUT_REALTIME
 IPTV_RS_POLL_INTERVAL_MS
 IPTV_RS_STARTUP_TIMEOUT_SECONDS
 IPTV_RS_RUNTIME_DIR
+IPTV_RS_HLS_PROFILE
+IPTV_RS_STARTUP_HOLDBACK_SECONDS
+IPTV_RS_STARTUP_MIN_PUBLISHABLE_SEGMENTS
+IPTV_RS_FAILED_SESSION_RETENTION_SECONDS
+IPTV_RS_PERSIST_SEQUENCE_STATE
+IPTV_RS_SEQUENCE_RESERVATION_BLOCK
+IPTV_RS_STATE_DIR
+IPTV_RS_NORMALIZE_HEIGHT
+IPTV_RS_NORMALIZE_FPS
+IPTV_RS_TARGET_AUDIO_CODEC
+IPTV_RS_TARGET_AUDIO_RATE
+IPTV_RS_TARGET_AUDIO_CHANNELS
+IPTV_RS_TARGET_AUDIO_BITRATE_KBPS
+IPTV_RS_COPY_VALIDATE_FIRST_SEGMENT
+IPTV_RS_COPY_MAX_SEGMENT_SECONDS
+IPTV_RS_COPY_MIN_VERIFIED_CANDIDATES
+IPTV_RS_DISCONTINUITY_ON_SESSION_START
+IPTV_RS_RECONNECT_GRACE_MIN_SECONDS
+IPTV_RS_RECONNECT_GRACE_MAX_SECONDS
+IPTV_RS_RECONNECT_GRACE_STARTUP_BUDGET_SECONDS
+IPTV_RS_SOURCE_RECOVERY_DEADLINE_SECONDS
+IPTV_RS_SAME_SOURCE_RETRIES
+IPTV_RS_RETRY_BACKOFF_INITIAL_MS
+IPTV_RS_RETRY_BACKOFF_MULTIPLIER
+IPTV_RS_RETRY_BACKOFF_MAX_MS
+IPTV_RS_RETRY_JITTER_PCT
+IPTV_RS_FAILED_IDLE_RETRY_INITIAL_SECONDS
+IPTV_RS_FAILED_IDLE_RETRY_MAX_SECONDS
+IPTV_RS_FAILED_IDLE_RETRY_JITTER_PCT
+IPTV_RS_STABLE_RESET_SECONDS
+IPTV_RS_PLAYLIST_WAIT_SECONDS
+IPTV_RS_PLAYLIST_CACHE_CONTROL
+IPTV_RS_SEGMENT_CACHE_CONTROL
+IPTV_RS_RETRY_AFTER_SECONDS
+IPTV_RS_CAPACITY_RETURNS_503
+IPTV_RS_UPSTREAM_CONNECT_TIMEOUT_SECONDS
+IPTV_RS_UPSTREAM_READ_TIMEOUT_SECONDS
+IPTV_RS_FFMPEG_RW_TIMEOUT_MS
+IPTV_RS_FFMPEG_PROBESIZE_BYTES
+IPTV_RS_FFMPEG_ANALYZEDURATION_US
+IPTV_RS_ERROR_LOG_TAIL_LINES
 ```
 
 为便于测试，也接受不带前缀的短名：`SEGMENT_SECONDS`、`HOLDBACK_SECONDS`、`STARTUP_MIN_SEGMENTS`、`PLAYLIST_WINDOW_SECONDS`、`IDLE_SECONDS`、`MAX_STREAMS`、`MAX_ACTIVE_PRODUCERS`、`SWITCH_COOLDOWN_SECONDS`、`MAX_AUTO_SWITCHES`、`STALL_TIMEOUT_SECONDS`、`WARMUP_SECONDS`、`TRANSCODE_MODE`、`QSV_HW_DECODE`、`FFMPEG_PATH` 等；`IPTV_RS_*` 优先于短名。

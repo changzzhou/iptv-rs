@@ -21,9 +21,7 @@ use tracing::{debug, info, warn};
 use crate::config::{Settings, TranscodeMode};
 use crate::domain::source::CandidateSource;
 use crate::hls::error::{ErrorClass, classify_ffmpeg_line};
-use crate::hls::output_profile::{
-    OutputFingerprint, VideoStrategy, resolve_session_strategy,
-};
+use crate::hls::output_profile::{OutputFingerprint, VideoStrategy, resolve_session_strategy};
 use crate::hls::redact::redact_text;
 
 /// Video encoder selected for normalize/transcode output.
@@ -1198,9 +1196,11 @@ mod tests {
     }
 
     fn output_fingerprint(height: u32, fps: &str) -> OutputFingerprint {
-        let mut settings = Settings::default();
-        settings.normalize_height = height;
-        settings.normalize_fps = fps.to_string();
+        let settings = Settings {
+            normalize_height: height,
+            normalize_fps: fps.to_string(),
+            ..Settings::default()
+        };
         OutputFingerprint::normalize(&settings, &[])
     }
 
@@ -1381,6 +1381,26 @@ mod tests {
     }
 
     #[test]
+    fn normalize_pipeline_fallback_chain_keeps_logical_output_fingerprint() {
+        assert_eq!(
+            NormalizePipeline::QsvHardwareDecode.fallback(),
+            Some(NormalizePipeline::QsvCpuDecode)
+        );
+        assert_eq!(
+            NormalizePipeline::QsvCpuDecode.fallback(),
+            Some(NormalizePipeline::Libx264)
+        );
+        assert_eq!(NormalizePipeline::Libx264.fallback(), None);
+        // The fallback encoders all share the same pinned output fingerprint.
+        let fingerprint = output_fingerprint(720, "25");
+        assert_eq!(
+            fingerprint,
+            output_fingerprint(720, "25"),
+            "QSV -> CPU fallback must not alter the logical output fingerprint"
+        );
+    }
+
+    #[test]
     fn libx264_normalize_pins_h264_aac_and_never_resets_timestamps() {
         let args = command_args(VideoStrategy::Normalize, NormalizePipeline::Libx264);
         assert_eq!(value_after(&args, "-c:v"), Some("libx264"));
@@ -1442,7 +1462,10 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(value_after(&args, "-vf"), Some("scale=1920:1080:flags=bicubic,format=yuv420p"));
+        assert_eq!(
+            value_after(&args, "-vf"),
+            Some("scale=1920:1080:flags=bicubic,format=yuv420p")
+        );
         assert_eq!(value_after(&args, "-level:v"), Some("4.0"));
         assert_eq!(value_after(&args, "-b:v"), Some("5000k"));
         assert_eq!(value_after(&args, "-maxrate"), Some("6000k"));

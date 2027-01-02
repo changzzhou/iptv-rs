@@ -521,13 +521,10 @@ impl Settings {
         if self.copy_min_verified_candidates == 0 {
             bail!("copy_min_verified_candidates must be at least 1");
         }
-        if !self.reconnect_grace_min_seconds.is_finite()
-            || self.reconnect_grace_min_seconds < 0.0
-        {
+        if !self.reconnect_grace_min_seconds.is_finite() || self.reconnect_grace_min_seconds < 0.0 {
             bail!("reconnect_grace_min_seconds must be a non-negative finite number");
         }
-        if !self.reconnect_grace_max_seconds.is_finite() || self.reconnect_grace_max_seconds < 0.0
-        {
+        if !self.reconnect_grace_max_seconds.is_finite() || self.reconnect_grace_max_seconds < 0.0 {
             bail!("reconnect_grace_max_seconds must be a non-negative finite number");
         }
         if self.reconnect_grace_min_seconds > self.reconnect_grace_max_seconds {
@@ -916,23 +913,53 @@ mod tests {
 
     #[test]
     fn validates_gate_a_knobs() {
-        let mut settings = Settings::default();
-        settings.normalize_height = 480;
-        assert!(settings.validate().is_err());
-        let mut settings = Settings::default();
-        settings.normalize_fps = "60".to_string();
-        assert!(settings.validate().is_err());
-        let mut settings = Settings::default();
-        settings.failed_session_retention_seconds = 5.0;
-        assert!(settings.validate().is_err());
-        let mut settings = Settings::default();
-        settings.retry_jitter_pct = 150.0;
-        assert!(settings.validate().is_err());
-        let mut settings = Settings::default();
-        settings.reconnect_grace_min_seconds = 25.0;
-        assert!(settings.validate().is_err());
-        let mut settings = Settings::default();
-        settings.copy_min_verified_candidates = 0;
-        assert!(settings.validate().is_err());
+        assert!(
+            Settings {
+                normalize_height: 480,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Settings {
+                normalize_fps: "60".to_string(),
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Settings {
+                failed_session_retention_seconds: 5.0,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Settings {
+                retry_jitter_pct: 150.0,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Settings {
+                reconnect_grace_min_seconds: 25.0,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Settings {
+                copy_min_verified_candidates: 0,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

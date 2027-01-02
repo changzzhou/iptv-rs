@@ -59,8 +59,8 @@ impl SequenceState {
 
     /// Parses and validates a persisted state document.
     pub fn from_json(bytes: &[u8], channel: &str) -> Result<Self, StateError> {
-        let state: SequenceState =
-            serde_json::from_slice(bytes).map_err(|error| StateError::Corrupt(error.to_string()))?;
+        let state: SequenceState = serde_json::from_slice(bytes)
+            .map_err(|error| StateError::Corrupt(error.to_string()))?;
         if state.version != STATE_VERSION {
             return Err(StateError::Corrupt(format!(
                 "unsupported sequence state version {}",
@@ -80,7 +80,9 @@ impl SequenceState {
     pub fn sanitize(&mut self, reservation_block: u64) {
         let block = reservation_block.max(1);
         if self.next_media_seq_reserved == 0 {
-            let base = self.last_published_sequence.map_or(0, |sequence| sequence + 1);
+            let base = self
+                .last_published_sequence
+                .map_or(0, |sequence| sequence + 1);
             self.next_media_seq_reserved = ((base / block) + 1) * block;
         }
     }
@@ -217,32 +219,36 @@ impl SequenceStateStore {
     /// Reserves `sequence`, ensures the discontinuity high-water covers
     /// `discontinuity_target`, and atomically persists the write-ahead state
     /// before the caller may publish the segment.
+    ///
+    /// The in-memory state is only committed after the fsync+rename succeeds,
+    /// so a failed write never lets a later call think the sequence is already
+    /// reserved and silently publish without durable state.
     pub fn ensure_reserved(
         &mut self,
         sequence: u64,
         discontinuity_target: Option<u64>,
     ) -> Result<(), StateError> {
-        let mut changed = false;
+        let mut next = self.state.clone();
         let block = self.reservation_block.max(1);
-        if sequence >= self.state.next_media_seq_reserved {
+        if sequence >= next.next_media_seq_reserved {
             let blocks = (sequence / block) + 1;
-            self.state.next_media_seq_reserved = blocks.saturating_mul(block);
-            changed = true;
+            next.next_media_seq_reserved = blocks.saturating_mul(block);
         }
         if let Some(target) = discontinuity_target
-            && target > self.state.discontinuity_sequence_high_water
+            && target > next.discontinuity_sequence_high_water
         {
-            self.state.discontinuity_sequence_high_water = target;
-            changed = true;
+            next.discontinuity_sequence_high_water = target;
         }
-        if self.state.last_published_sequence != Some(sequence) {
-            self.state.last_published_sequence = Some(sequence);
-            changed = true;
+        next.last_published_sequence = Some(sequence);
+        if next == self.state {
+            return Ok(());
         }
-        if changed {
-            self.state.updated_at_unix_ms = unix_millis();
-            self.persist()?;
-        }
+        next.updated_at_unix_ms = unix_millis();
+        let bytes = serde_json::to_vec_pretty(&next)
+            .map_err(|error| StateError::Corrupt(error.to_string()))?;
+        atomic_write_fsync(&self.path, &bytes)?;
+        self.state = next;
+        self.writes = self.writes.saturating_add(1);
         Ok(())
     }
 
@@ -304,11 +310,7 @@ pub fn atomic_write_fsync(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn quarantine_corrupt(path: &Path) {
-    let backup = path.with_extension(format!(
-        "corrupt.{}.{}",
-        std::process::id(),
-        unix_millis()
-    ));
+    let backup = path.with_extension(format!("corrupt.{}.{}", std::process::id(), unix_millis()));
     let _ = fs::rename(path, backup);
 }
 
@@ -420,12 +422,14 @@ mod tests {
         let path = store.path().to_path_buf();
         let _ = fs::remove_file(&path);
         fs::create_dir_all(path.join("blocker")).expect("blocker dir");
-        let error = store
-            .ensure_reserved(0, None)
-            .expect_err("write must fail");
+        let error = store.ensure_reserved(0, None).expect_err("write must fail");
         assert!(matches!(error, StateError::Io(_)), "unexpected: {error:?}");
-        // In-memory high-water may be mutated, but the error must propagate so
-        // the actor keeps the old playlist and refuses to publish.
+        // A retry with the same sequence must also fail: the failed attempt
+        // must not have been committed into the in-memory high-water state.
+        let retry = store
+            .ensure_reserved(0, None)
+            .expect_err("retry must still fail until the path is writable");
+        assert!(matches!(retry, StateError::Io(_)), "unexpected: {retry:?}");
     }
 
     #[test]

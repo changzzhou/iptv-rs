@@ -33,12 +33,8 @@ use crate::hls::producer::{
 };
 use crate::hls::redact::{hash_source, redact_text, redact_url};
 use crate::hls::segment_store::SegmentStore;
-use crate::hls::sequence_state::{
-    SequenceStateStore, atomic_write_fsync, resolve_state_dir,
-};
-use crate::hls::ts_validate::{
-    TsRequirements, decode_smoke, probe_segment, validate_ts_bytes,
-};
+use crate::hls::sequence_state::{SequenceStateStore, atomic_write_fsync, resolve_state_dir};
+use crate::hls::ts_validate::{TsRequirements, decode_smoke, probe_segment, validate_ts_bytes};
 
 /// Lightweight HTTP request counters shared between routes and snapshots.
 #[derive(Debug, Default)]
@@ -378,10 +374,7 @@ pub(crate) async fn spawn_channel_actor(
     let segments_dir = channel_dir.join("segments");
     tokio::fs::create_dir_all(&segments_dir).await?;
 
-    let state_dir = resolve_state_dir(
-        &producer_config.runtime_dir,
-        settings.state_dir.as_deref(),
-    );
+    let state_dir = resolve_state_dir(&producer_config.runtime_dir, settings.state_dir.as_deref());
     let sequence_store = if settings.persist_sequence_state {
         match SequenceStateStore::open(
             &state_dir,
@@ -838,9 +831,7 @@ impl ChannelActor {
             return Err(EnsureError::NoCandidates);
         }
         if self.state == ChannelState::FailedIdle
-            && self
-                .next_retry_at
-                .is_some_and(|at| Instant::now() < at)
+            && self.next_retry_at.is_some_and(|at| Instant::now() < at)
         {
             // FailedIdle background retry is not due yet: return immediately so
             // the HTTP layer can serve the grace playlist or a short 503.
@@ -889,8 +880,10 @@ impl ChannelActor {
         self.normalize_pipeline = self.producer_config.normalize_pipeline;
         self.output_fingerprint =
             OutputFingerprint::normalize(&self.settings, &self.channel.candidates);
-        self.copy_group =
-            resolve_copy_group(&self.channel.candidates, self.settings.copy_min_verified_candidates);
+        self.copy_group = resolve_copy_group(
+            &self.channel.candidates,
+            self.settings.copy_min_verified_candidates,
+        );
         self.session_copy_fingerprint = None;
         self.copy_no_failover_override =
             self.video_strategy == VideoStrategy::Copy && self.channel.candidates.len() < 2;
@@ -980,9 +973,8 @@ impl ChannelActor {
                 return false;
             }
             if let Some(expected) = &self.session_copy_fingerprint
-                && let Some(metadata) = CopyFingerprint::from_source_metadata(
-                    &self.channel.candidates[index].metadata,
-                )
+                && let Some(metadata) =
+                    CopyFingerprint::from_source_metadata(&self.channel.candidates[index].metadata)
                 && !metadata.compatible_with(expected)
             {
                 return false;
@@ -1068,7 +1060,7 @@ impl ChannelActor {
         self.attempt_progressed = false;
         self.attempt_started_at = Some(now);
         self.probe_issued_generation = None;
-        let lazy_wait = (self.settings.first_segment_timeout_seconds / 3.0).min(2.0).max(0.0);
+        let lazy_wait = (self.settings.first_segment_timeout_seconds / 3.0).clamp(0.0, 2.0);
         self.probe_deadline = Some(now + Duration::from_secs_f64(lazy_wait));
         self.last_segment_completed_at = None;
         self.producer_pts_cursor = None;
@@ -1128,9 +1120,7 @@ impl ChannelActor {
         let now = Instant::now();
         match event {
             ProducerEvent::Started { generation, pid } => {
-                if self.is_current_generation(generation)
-                    && self.state.is_capacity_user()
-                {
+                if self.is_current_generation(generation) && self.state.is_capacity_user() {
                     self.producer_pid = pid;
                     self.publish_snapshot();
                 }
@@ -1187,8 +1177,13 @@ impl ChannelActor {
                     return;
                 }
                 if immediate {
-                    self.on_attempt_failure(now, class, SwitchReason::SourceError, self.attempt_had_segment)
-                        .await;
+                    self.on_attempt_failure(
+                        now,
+                        class,
+                        SwitchReason::SourceError,
+                        self.attempt_had_segment,
+                    )
+                    .await;
                     return;
                 }
                 if let Some(health) = self.health.as_mut() {
@@ -1237,15 +1232,14 @@ impl ChannelActor {
                     .unwrap_or_else(|| {
                         format!("ffmpeg exited (success={success}, code={code:?}, elapsed={exit_elapsed:?})")
                     });
+                let fallback_class = if had_segment || self.attempt_had_segment {
+                    ErrorClass::UpstreamEof
+                } else {
+                    ErrorClass::Unknown
+                };
                 let class = last_class
                     .or(self.last_error_class)
-                    .unwrap_or_else(|| {
-                        if had_segment || self.attempt_had_segment {
-                            ErrorClass::UpstreamEof
-                        } else {
-                            ErrorClass::Unknown
-                        }
-                    });
+                    .unwrap_or(fallback_class);
                 self.current_producer = None;
                 self.producer_pid = None;
                 self.last_error = Some(message);
@@ -1255,8 +1249,13 @@ impl ChannelActor {
                 } else {
                     SwitchReason::SourceError
                 };
-                self.on_attempt_failure(now, class, reason, had_segment || self.attempt_had_segment)
-                    .await;
+                self.on_attempt_failure(
+                    now,
+                    class,
+                    reason,
+                    had_segment || self.attempt_had_segment,
+                )
+                .await;
             }
             ProducerEvent::Stopped { generation } => {
                 self.cleanup_attempt(generation).await;
@@ -1294,9 +1293,10 @@ impl ChannelActor {
         let mut requirements = match self.video_strategy {
             VideoStrategy::Normalize => TsRequirements::for_normalize(&self.output_fingerprint),
             VideoStrategy::Copy => {
-                let expected = self.session_copy_fingerprint.as_ref().or_else(|| {
-                    self.copy_group.as_ref().map(|group| &group.fingerprint)
-                });
+                let expected = self
+                    .session_copy_fingerprint
+                    .as_ref()
+                    .or_else(|| self.copy_group.as_ref().map(|group| &group.fingerprint));
                 TsRequirements::for_copy(expected)
             }
         };
@@ -1306,13 +1306,30 @@ impl ChannelActor {
         let report = match validate_ts_bytes(&data, &requirements) {
             Ok(report) => report,
             Err(error) => {
-                self.on_segment_validation_failure(
-                    now,
-                    error.class,
-                    format!("{}: {}", error.reason, error.detail),
-                    &source_path,
-                )
-                .await;
+                let detail = format!("{}: {}", error.reason, error.detail);
+                let fingerprint_mismatch = matches!(
+                    error.reason,
+                    "video_profile_mismatch"
+                        | "video_level_mismatch"
+                        | "width_mismatch"
+                        | "height_mismatch"
+                        | "fps_mismatch"
+                        | "pix_fmt_mismatch"
+                        | "b_frames_present"
+                        | "audio_codec_mismatch"
+                        | "audio_rate_mismatch"
+                        | "audio_channels_mismatch"
+                );
+                if fingerprint_mismatch && self.video_strategy == VideoStrategy::Copy {
+                    self.on_copy_fingerprint_mismatch(now, &source_path, detail)
+                        .await;
+                } else if fingerprint_mismatch && self.video_strategy == VideoStrategy::Normalize {
+                    self.on_output_fingerprint_mismatch(now, &source_path, detail)
+                        .await;
+                } else {
+                    self.on_segment_validation_failure(now, error.class, detail, &source_path)
+                        .await;
+                }
                 return;
             }
         };
@@ -1337,55 +1354,54 @@ impl ChannelActor {
             return;
         }
 
-        // Deep validation (ffprobe + decode smoke) on the first segment of
-        // every producer and switch boundary.
-        let probe = if !self.attempt_had_segment || self.video_strategy == VideoStrategy::Normalize {
-            let timeout = Duration::from_secs(5);
-            let probe = match probe_segment(
-                &self.producer_config.ffprobe_path,
-                &source_path,
-                timeout,
-            )
-            .await
-            {
-                Ok(probe) => probe,
-                Err(class) => {
+        // Deep validation (ffprobe + decode smoke) only on the first segment of
+        // every producer and switch boundary; subsequent segments use the
+        // lightweight TS validator above.
+        let deep_required = !self.attempt_had_segment
+            && (self.video_strategy == VideoStrategy::Normalize
+                || self.settings.copy_validate_first_segment);
+        let probe =
+            if deep_required {
+                let timeout = Duration::from_secs(5);
+                let probe =
+                    match probe_segment(&self.producer_config.ffprobe_path, &source_path, timeout)
+                        .await
+                    {
+                        Ok(probe) => probe,
+                        Err(class) => {
+                            self.on_segment_validation_failure(
+                                now,
+                                class,
+                                "ffprobe deep validation failed".to_string(),
+                                &source_path,
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                if let Err(class) =
+                    decode_smoke(&self.producer_config.ffmpeg_path, &source_path, timeout).await
+                {
                     self.on_segment_validation_failure(
                         now,
                         class,
-                        "ffprobe deep validation failed".to_string(),
+                        "full decode smoke test failed".to_string(),
                         &source_path,
                     )
                     .await;
                     return;
                 }
+                Some(probe)
+            } else {
+                None
             };
-            if let Err(class) = decode_smoke(
-                &self.producer_config.ffmpeg_path,
-                &source_path,
-                timeout,
-            )
-            .await
-            {
-                self.on_segment_validation_failure(
-                    now,
-                    class,
-                    "full decode smoke test failed".to_string(),
-                    &source_path,
-                )
-                .await;
-                return;
-            }
-            Some(probe)
-        } else {
-            None
-        };
 
         if let Some(probe) = &probe {
             match self.video_strategy {
                 VideoStrategy::Normalize => {
                     if let Err(detail) = probe.check_normalize(&self.output_fingerprint) {
-                        self.on_output_fingerprint_mismatch(now, &source_path, detail).await;
+                        self.on_output_fingerprint_mismatch(now, &source_path, detail)
+                            .await;
                         return;
                     }
                 }
@@ -1399,7 +1415,8 @@ impl ChannelActor {
                             self.on_copy_fingerprint_mismatch(
                                 now,
                                 &source_path,
-                                format!("candidate copy fingerprint differs from pinned session fingerprint"),
+                                "candidate copy fingerprint differs from pinned session fingerprint"
+                                    .to_string(),
                             )
                             .await;
                             return;
@@ -1452,7 +1469,8 @@ impl ChannelActor {
             self.persist_blocked = true;
             self.sequence_persist_fail_total = self.sequence_persist_fail_total.saturating_add(1);
             self.segments_dropped_total = self.segments_dropped_total.saturating_add(1);
-            self.last_error = Some("sequence state store unavailable; holding last playlist".to_string());
+            self.last_error =
+                Some("sequence state store unavailable; holding last playlist".to_string());
             self.publish_snapshot();
             return;
         }
@@ -1525,25 +1543,17 @@ impl ChannelActor {
         // lightweight counter derived from the health tracker's total rounds is
         // not exposed; instead reset when the playlist has >= 3 shown segments
         // from this source or when the channel is stably playing.
-        let shown_for_source = self
-            .last_render
-            .as_ref()
-            .map_or(0, |render| {
-                render
-                    .shown
-                    .iter()
-                    .filter(|segment| segment.source_index == producer_index)
-                    .count()
-            });
-        let ready_long_enough = self
-            .startup_ready_ms
-            .is_some_and(|_| {
-                self.ready_at_wall.is_some_and(|at| {
-                    SystemTime::now()
-                        .duration_since(at)
-                        .map_or(false, |elapsed| {
-                            elapsed.as_secs_f64() >= self.settings.stable_reset_seconds
-                        })
+        let shown_for_source = self.last_render.as_ref().map_or(0, |render| {
+            render
+                .shown
+                .iter()
+                .filter(|segment| segment.source_index == producer_index)
+                .count()
+        });
+        let ready_long_enough = self.startup_ready_ms.is_some()
+            && self.ready_at_wall.is_some_and(|at| {
+                SystemTime::now().duration_since(at).is_ok_and(|elapsed| {
+                    elapsed.as_secs_f64() >= self.settings.stable_reset_seconds
                 })
             });
         if shown_for_source >= 3 || ready_long_enough {
@@ -1699,8 +1709,12 @@ impl ChannelActor {
         self.current_producer = None;
         self.health = None;
         self.producer_pid = None;
-        self.fail_session(now, ErrorClass::InvalidTs, SwitchReason::OutputFingerprintMismatch)
-            .await;
+        self.fail_session(
+            now,
+            ErrorClass::InvalidTs,
+            SwitchReason::OutputFingerprintMismatch,
+        )
+        .await;
     }
 
     /// Attempts a local pipeline fallback that keeps the logical output
@@ -1845,7 +1859,8 @@ impl ChannelActor {
         self.producer_pid = None;
         self.attempt_had_segment = false;
         self.attempt_progressed = false;
-        self.switch_source_opts(now, reason, !class.is_local()).await;
+        self.switch_source_opts(now, reason, !class.is_local())
+            .await;
     }
 
     fn start_recovery_round(&mut self, now: Instant) {
@@ -1889,7 +1904,12 @@ impl ChannelActor {
         self.switch_source_opts(now, reason, true).await;
     }
 
-    async fn switch_source_opts(&mut self, now: Instant, reason: SwitchReason, record_failure: bool) {
+    async fn switch_source_opts(
+        &mut self,
+        now: Instant,
+        reason: SwitchReason,
+        record_failure: bool,
+    ) {
         let class = self.last_error_class;
         self.start_recovery_round(now);
         let Some(current) = self.active_candidate else {
@@ -1917,9 +1937,7 @@ impl ChannelActor {
             self.publish_snapshot();
             return;
         }
-        if record_failure
-            && let Some(backoff) = self.backoffs.get_mut(current)
-        {
+        if record_failure && let Some(backoff) = self.backoffs.get_mut(current) {
             backoff.record_failure(now);
         }
         self.tried_in_round.insert(current);
@@ -1995,7 +2013,8 @@ impl ChannelActor {
             switch_count = self.switch_count,
             "switching source"
         );
-        self.spawn_producer_for(next, now, ProducerStart::Switch).await;
+        self.spawn_producer_for(next, now, ProducerStart::Switch)
+            .await;
         let to_source = self.source_snapshot(next);
         let health_after = self.health.as_ref().map_or(0.0, |health| health.score(now));
         self.recent_switches.push_back(SwitchEvent {
@@ -2049,9 +2068,9 @@ impl ChannelActor {
         if let Some(render) = self.last_render.take()
             && render.ready
         {
-            let expires = self.grace_deadline.unwrap_or_else(|| {
-                now + Duration::from_secs_f64(self.adaptive_grace_seconds())
-            });
+            let expires = self
+                .grace_deadline
+                .unwrap_or_else(|| now + Duration::from_secs_f64(self.adaptive_grace_seconds()));
             self.grace_playlist = Some(GracePlaylist {
                 render,
                 expires_at: expires,
@@ -2114,20 +2133,19 @@ impl ChannelActor {
 
     async fn on_tick(&mut self) {
         let now = Instant::now();
-        self.retired_producers.retain(|handle| !handle.is_finished());
+        self.retired_producers
+            .retain(|handle| !handle.is_finished());
         self.expire_segment_files(now).await;
 
-        if self.persist_blocked
-            && self
-                .persist_retry_at
-                .is_none_or(|retry_at| now >= retry_at)
-        {
+        if self.persist_blocked && self.persist_retry_at.is_none_or(|retry_at| now >= retry_at) {
             self.persist_retry_at = Some(now + Duration::from_secs(5));
             self.try_recover_persistence(now).await;
         }
 
         if self.state.is_capacity_user()
-            && now.saturating_duration_since(self.last_access).as_secs_f64()
+            && now
+                .saturating_duration_since(self.last_access)
+                .as_secs_f64()
                 >= self.settings.idle_seconds
         {
             info!(channel = %self.channel.key, "stopping idle channel");
@@ -2135,7 +2153,9 @@ impl ChannelActor {
             return;
         }
         if self.state == ChannelState::FailedIdle
-            && now.saturating_duration_since(self.last_access).as_secs_f64()
+            && now
+                .saturating_duration_since(self.last_access)
+                .as_secs_f64()
                 >= self.settings.idle_seconds
         {
             info!(
@@ -2265,9 +2285,7 @@ impl ChannelActor {
             SwitchReason::FirstSegmentTimeout
             | SwitchReason::StallTimeout
             | SwitchReason::OverdueLowBuffer => ErrorClass::ReadTimeout,
-            SwitchReason::ConsecutiveErrors => {
-                self.last_error_class.unwrap_or(ErrorClass::Unknown)
-            }
+            SwitchReason::ConsecutiveErrors => self.last_error_class.unwrap_or(ErrorClass::Unknown),
             _ => self.last_error_class.unwrap_or(ErrorClass::Unknown),
         };
         self.on_attempt_failure(now, class, reason, self.attempt_had_segment)
@@ -2286,10 +2304,9 @@ impl ChannelActor {
                 ChannelState::Starting | ChannelState::Buffering | ChannelState::Switching
             )
             && match self.switching_target {
-                Some((target_index, minimum_sequence)) => render
-                    .shown
-                    .iter()
-                    .any(|segment| segment.source_index == target_index && segment.seq >= minimum_sequence),
+                Some((target_index, minimum_sequence)) => render.shown.iter().any(|segment| {
+                    segment.source_index == target_index && segment.seq >= minimum_sequence
+                }),
                 None => true,
             };
         self.last_render = Some(render);
@@ -2402,8 +2419,7 @@ impl ChannelActor {
     }
 
     fn probe_remaining_budget(&self, now: Instant) -> Duration {
-        let mut remaining =
-            Duration::from_secs_f64(self.settings.source_recovery_deadline_seconds);
+        let mut remaining = Duration::from_secs_f64(self.settings.source_recovery_deadline_seconds);
         if let Some(started) = self.recovery_started_at {
             let deadline =
                 started + Duration::from_secs_f64(self.settings.source_recovery_deadline_seconds);
@@ -2448,18 +2464,20 @@ impl ChannelActor {
             self.persist_retry_at = None;
             info!(channel = %self.channel.key, "sequence state persistence recovered");
         } else {
-            self.sequence_persist_fail_total =
-                self.sequence_persist_fail_total.saturating_add(1);
+            self.sequence_persist_fail_total = self.sequence_persist_fail_total.saturating_add(1);
             self.persist_retry_at = Some(now + Duration::from_secs(5));
         }
     }
 
     fn mark_all_segments_evicted(&mut self, now: Instant, failed_grace: bool) {
         for entry in self.segments.entries_for_channel(&self.channel.key) {
-            let eviction = self.evicted_files.entry(entry.sequence).or_insert(Eviction {
-                evicted_at: now,
-                failed_grace,
-            });
+            let eviction = self
+                .evicted_files
+                .entry(entry.sequence)
+                .or_insert(Eviction {
+                    evicted_at: now,
+                    failed_grace,
+                });
             if failed_grace {
                 eviction.failed_grace = true;
             }
@@ -2547,7 +2565,9 @@ impl ChannelActor {
 
     fn publish_snapshot(&self) {
         let now = Instant::now();
-        let active_source = self.active_candidate.map(|index| self.source_snapshot(index));
+        let active_source = self
+            .active_candidate
+            .map(|index| self.source_snapshot(index));
         let health_score = self.health.as_ref().map_or(0.0, |health| health.score(now));
         let (profile, encoder, hardware_decode) = if self.state.is_capacity_user() {
             match self.video_strategy {
@@ -2682,7 +2702,11 @@ pub fn adaptive_grace_formula(settings: &Settings) -> f64 {
     let grace = formula
         .max(settings.reconnect_grace_min_seconds)
         .min(settings.reconnect_grace_max_seconds);
-    if grace.is_finite() { grace.max(0.0) } else { 0.0 }
+    if grace.is_finite() {
+        grace.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 fn channel_dir(runtime_dir: &std::path::Path, key: &ChannelKey) -> PathBuf {
@@ -2727,28 +2751,17 @@ async fn move_file(source: &std::path::Path, destination: &std::path::Path) -> s
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::time::Duration;
 
-    use tokio::sync::Semaphore;
-
-    use super::{ProducerStart, channel_dir, merge_copy_fingerprints};
-    use crate::config::{Settings, TranscodeMode};
+    use super::{adaptive_grace_formula, channel_dir, empty_snapshot, merge_copy_fingerprints};
+    use crate::config::Settings;
     use crate::domain::channel::{ChannelDefinition, ChannelKey, ChannelState};
     use crate::domain::source::{CandidateSource, SourceMetadata, SourceOrigin};
-    use crate::hls::output_profile::CopyFingerprint;
-    use crate::hls::producer::{NormalizePipeline, ProducerConfig};
-    use crate::hls::segment_store::SegmentStore;
-    use crate::hls::sequence_state::SequenceStateStore;
 
     fn test_channel(key: &str, count: usize) -> ChannelDefinition {
         let candidates = (0..count)
             .map(|index| CandidateSource {
                 id: format!("source-{index}"),
-                url: format!(
-                    "http://user:secret@example.com/live/{index}.m3u8?token=abc#frag"
-                ),
+                url: "http://user:secret@example.com/live/index.m3u8?token=abc#frag".to_string(),
                 headers: BTreeMap::new(),
                 origin: SourceOrigin::Hls,
                 metadata: SourceMetadata::default(),
@@ -2762,31 +2775,11 @@ mod tests {
         }
     }
 
-    fn test_producer_config(runtime_dir: PathBuf) -> ProducerConfig {
-        let settings = Settings::default();
-        ProducerConfig {
-            ffmpeg_path: PathBuf::from("ffmpeg"),
-            ffprobe_path: PathBuf::from("ffprobe"),
-            segment_seconds: settings.segment_seconds,
-            input_realtime: settings.input_realtime,
-            transcode_mode: settings.transcode_mode,
-            normalize_pipeline: NormalizePipeline::Libx264,
-            poll_interval: Duration::from_millis(settings.poll_interval_ms),
-            runtime_dir,
-            ffmpeg_rw_timeout_ms: settings.ffmpeg_rw_timeout_ms,
-            ffmpeg_probesize_bytes: settings.ffmpeg_probesize_bytes,
-            ffmpeg_analyzeduration_us: settings.ffmpeg_analyzeduration_us,
-            segment_min_seconds: 0.5,
-            segment_max_seconds: 6.0,
-            error_log_tail_lines: 16,
-        }
-    }
-
     #[test]
     fn playlist_body_is_not_serialized_in_runtime_snapshots() {
         let settings = Settings::default();
         let channel = test_channel("key", 1);
-        let mut snapshot = super::empty_snapshot(&channel, &settings, 0);
+        let mut snapshot = empty_snapshot(&channel, &settings, 0);
         snapshot.state = ChannelState::Playing;
         snapshot.profile = Some("copy".to_string());
         snapshot.encoder = Some("copy".to_string());
@@ -2812,28 +2805,36 @@ mod tests {
 
     #[test]
     fn adaptive_grace_matches_gate_a_formula_and_hard_cap() {
-        let mut settings = Settings::default();
-        settings.segment_seconds = 2.0;
-        settings.reconnect_grace_min_seconds = 10.0;
-        settings.reconnect_grace_max_seconds = 20.0;
-        settings.reconnect_grace_startup_budget_seconds = 8.0;
+        let settings = Settings {
+            segment_seconds: 2.0,
+            reconnect_grace_min_seconds: 10.0,
+            reconnect_grace_max_seconds: 20.0,
+            reconnect_grace_startup_budget_seconds: 8.0,
+            ..Settings::default()
+        };
         // max(10, 2*2 + 8) = 12
-        assert!((super::adaptive_grace_formula(&settings) - 12.0).abs() < 1e-9);
+        assert!((adaptive_grace_formula(&settings) - 12.0).abs() < 1e-9);
         // 4s copy segments: max(10, 16) = 16 >= 15
-        settings.segment_seconds = 4.0;
-        let four_second_grace = super::adaptive_grace_formula(&settings);
-        assert!(four_second_grace >= 15.0);
+        let four_second = Settings {
+            segment_seconds: 4.0,
+            ..settings.clone()
+        };
+        assert!(adaptive_grace_formula(&four_second) >= 15.0);
         // Very large segments are capped at 20s.
-        settings.segment_seconds = 30.0;
-        assert!((super::adaptive_grace_formula(&settings) - 20.0).abs() < 1e-9);
+        let capped = Settings {
+            segment_seconds: 30.0,
+            ..settings
+        };
+        assert!((adaptive_grace_formula(&capped) - 20.0).abs() < 1e-9);
         // Compat profile: zero min/max means no grace.
-        settings.apply_compat_profile();
-        assert_eq!(super::adaptive_grace_formula(&settings), 0.0);
+        let mut compat = Settings::default();
+        compat.apply_compat_profile();
+        assert_eq!(adaptive_grace_formula(&compat), 0.0);
     }
 
     #[test]
     fn copy_fingerprint_merge_prefers_probe_details() {
-        let report = CopyFingerprint {
+        let report = crate::hls::output_profile::CopyFingerprint {
             video_codec: "h264".to_string(),
             video_profile: Some("high".to_string()),
             video_level: Some("3.1".to_string()),
@@ -2846,7 +2847,7 @@ mod tests {
             audio_sample_rate: Some(48_000),
             audio_channels: Some(2),
         };
-        let probe = CopyFingerprint {
+        let probe = crate::hls::output_profile::CopyFingerprint {
             video_codec: "h264".to_string(),
             video_profile: Some("high".to_string()),
             video_level: Some("3.1".to_string()),
@@ -2867,29 +2868,22 @@ mod tests {
 
     #[test]
     fn state_dir_is_outside_disposable_hls_tree() {
-        let dir = tempdir();
-        let runtime = dir.path().join("runtime");
+        let directory = tempfile::tempdir().expect("temp dir");
+        let runtime = directory.path().join("runtime");
         let channel = test_channel("chan", 1);
         let state_dir = crate::hls::sequence_state::resolve_state_dir(&runtime, None);
         assert!(!state_dir.starts_with(channel_dir(&runtime, &channel.key)));
         assert!(state_dir.starts_with(&runtime));
-        assert_eq!(state_dir.file_name().and_then(|n| n.to_str()), Some("state"));
+        assert_eq!(
+            state_dir.file_name().and_then(|n| n.to_str()),
+            Some("state")
+        );
     }
 
     #[test]
-    fn actor_starts_without_sequence_store_but_blocks_publication_when_persistence_required() {
-        // The actor wiring test is covered end-to-end; here we assert that
-        // persistent mode with a missing store is treated as blocked.
+    fn actor_defaults_require_persistent_sequence_reservations() {
         let settings = Settings::default();
         assert!(settings.persist_sequence_state);
         assert!(settings.sequence_reservation_block >= 128);
     }
-
-    fn tempdir() -> tempfile::TempDir {
-        tempfile::tempdir().expect("temp dir")
-    }
-
-    // Keep imports used by tests that exercise the producer helpers.
-    #[allow(dead_code)]
-    fn _unused(_: Arc<Semaphore>, _: SegmentStore, _: SequenceStateStore, _: ProducerStart, _: TranscodeMode) {}
 }

@@ -532,11 +532,7 @@ async fn reload_catalog_if_needed(state: &AppState) {
     }
 }
 
-async fn serve_channel_playlist(
-    state: &AppState,
-    identifier: &str,
-    method: &Method,
-) -> Response {
+async fn serve_channel_playlist(state: &AppState, identifier: &str, method: &Method) -> Response {
     let Some(handle) = state.registry.resolve(identifier) else {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -560,13 +556,7 @@ async fn serve_channel_playlist(
         return response;
     }
 
-    let wait = Duration::from_secs_f64(
-        state
-            .registry
-            .settings()
-            .playlist_wait_seconds
-            .max(0.0),
-    );
+    let wait = Duration::from_secs_f64(state.registry.settings().playlist_wait_seconds.max(0.0));
     match handle.wait_for_playlist(wait).await {
         Ok(snapshot) => {
             if let Some(body) = snapshot.playlist_body.clone() {
@@ -666,10 +656,7 @@ fn service_unavailable(
     if let Ok(value) = HeaderValue::from_str(&settings.retry_after_seconds.to_string()) {
         headers.insert(HeaderName::from_static("retry-after"), value);
     }
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 

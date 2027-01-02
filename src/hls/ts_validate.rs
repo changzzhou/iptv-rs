@@ -230,10 +230,7 @@ impl TsRequirements {
 }
 
 /// Validates a complete MPEG-TS segment read from `bytes`.
-pub fn validate_ts_bytes(
-    bytes: &[u8],
-    requirements: &TsRequirements,
-) -> Result<TsReport, TsError> {
+pub fn validate_ts_bytes(bytes: &[u8], requirements: &TsRequirements) -> Result<TsReport, TsError> {
     if bytes.is_empty() {
         return Err(TsError::new("empty", "segment is empty"));
     }
@@ -366,17 +363,13 @@ pub fn validate_ts_bytes(
                     audio_stream_type = None;
                     for (stream_type, elementary_pid) in streams {
                         match stream_type {
-                            0x1b | 0x24 | 0x02 | 0x01 => {
-                                if video_pid.is_none() {
-                                    video_pid = Some(elementary_pid);
-                                    video_stream_type = Some(stream_type);
-                                }
+                            0x1b | 0x24 | 0x02 | 0x01 if video_pid.is_none() => {
+                                video_pid = Some(elementary_pid);
+                                video_stream_type = Some(stream_type);
                             }
-                            0x0f | 0x03 | 0x04 | 0x11 => {
-                                if audio_pid.is_none() {
-                                    audio_pid = Some(elementary_pid);
-                                    audio_stream_type = Some(stream_type);
-                                }
+                            0x0f | 0x03 | 0x04 | 0x11 if audio_pid.is_none() => {
+                                audio_pid = Some(elementary_pid);
+                                audio_stream_type = Some(stream_type);
                             }
                             _ => {}
                         }
@@ -438,7 +431,10 @@ pub fn validate_ts_bytes(
         return Err(TsError::new("pmt_missing", "PMT table not found"));
     }
     let Some(video_pid) = video_pid else {
-        return Err(TsError::new("video_missing", "no video elementary stream in PMT"));
+        return Err(TsError::new(
+            "video_missing",
+            "no video elementary stream in PMT",
+        ));
     };
     let _ = video_pid;
     if video_es.is_empty() {
@@ -517,9 +513,7 @@ fn check_requirements(report: &TsReport, requirements: &TsRequirements) -> Resul
             "H.264 SPS/PPS were not present in the segment",
         ));
     }
-    if requirements.require_first_frame_idr
-        && !(report.first_video_is_idr && report.has_idr)
-    {
+    if requirements.require_first_frame_idr && !(report.first_video_is_idr && report.has_idr) {
         return Err(TsError::new(
             "first_frame_not_idr",
             "first H.264 video frame is not an IDR picture",
@@ -532,7 +526,9 @@ fn check_requirements(report: &TsReport, requirements: &TsRequirements) -> Resul
         ));
     }
     if let Some(min) = requirements.min_duration_seconds
-        && report.duration_seconds.is_some_and(|duration| duration + 0.05 < min)
+        && report
+            .duration_seconds
+            .is_some_and(|duration| duration + 0.05 < min)
     {
         return Err(TsError::new(
             "duration_too_short",
@@ -594,10 +590,7 @@ fn check_requirements(report: &TsReport, requirements: &TsRequirements) -> Resul
         {
             return Err(TsError::new(
                 "height_mismatch",
-                format!(
-                    "height {} does not match expected {}",
-                    sps.height, expected
-                ),
+                format!("height {} does not match expected {}", sps.height, expected),
             ));
         }
         if let Some(expected) = requirements.expected_fps
@@ -619,7 +612,9 @@ fn check_requirements(report: &TsReport, requirements: &TsRequirements) -> Resul
             }
         }
         if requirements.require_no_b_frames
-            && sps.max_num_reorder_frames.is_some_and(|reorder| reorder > 0)
+            && sps
+                .max_num_reorder_frames
+                .is_some_and(|reorder| reorder > 0)
         {
             return Err(TsError::new(
                 "b_frames_present",
@@ -646,7 +641,10 @@ fn check_requirements(report: &TsReport, requirements: &TsRequirements) -> Resul
         {
             return Err(TsError::new(
                 "audio_codec_mismatch",
-                format!("audio profile {} does not match expected AAC-LC", audio.profile),
+                format!(
+                    "audio profile {} does not match expected AAC-LC",
+                    audio.profile
+                ),
             ));
         }
         if let Some(expected) = requirements.expected_audio_sample_rate
@@ -721,8 +719,7 @@ fn parse_pmt_section(section: &[u8]) -> Option<Vec<(u8, u16)>> {
     if end < 16 {
         return None;
     }
-    let program_info_length =
-        (usize::from(section[10] & 0x0f) << 8) | usize::from(section[11]);
+    let program_info_length = (usize::from(section[10] & 0x0f) << 8) | usize::from(section[11]);
     let mut offset = 12 + program_info_length;
     let stream_end = end.saturating_sub(4);
     let mut streams = Vec::new();
@@ -796,8 +793,6 @@ struct H264Summary {
 fn parse_h264_annexb(es: &[u8]) -> H264Summary {
     let mut summary = H264Summary::default();
     let mut first_vcl_seen = false;
-    let mut sps_seen = false;
-    let mut pps_seen = false;
     for nal in split_annexb_nals(es) {
         if nal.is_empty() {
             continue;
@@ -806,7 +801,6 @@ fn parse_h264_annexb(es: &[u8]) -> H264Summary {
         match nal_type {
             7 => {
                 summary.has_sps = true;
-                sps_seen = true;
                 if let Ok(rbsp) = rbsp_from_nal(nal)
                     && let Some(sps) = parse_sps(&rbsp)
                 {
@@ -815,7 +809,6 @@ fn parse_h264_annexb(es: &[u8]) -> H264Summary {
             }
             8 => {
                 summary.has_pps = true;
-                pps_seen = true;
             }
             5 => {
                 summary.has_idr = true;
@@ -823,13 +816,10 @@ fn parse_h264_annexb(es: &[u8]) -> H264Summary {
                     first_vcl_seen = true;
                     summary.first_vcl_is_idr = true;
                 }
-                let _ = (sps_seen, pps_seen);
             }
-            1..=4 => {
-                if !first_vcl_seen {
-                    first_vcl_seen = true;
-                    summary.first_vcl_is_idr = false;
-                }
+            1..=4 if !first_vcl_seen => {
+                first_vcl_seen = true;
+                summary.first_vcl_is_idr = false;
             }
             _ => {}
         }
@@ -937,7 +927,7 @@ impl<'a> BitReader<'a> {
 
     fn read_se(&mut self) -> Result<i32, ()> {
         let code = self.read_ue()?;
-        let magnitude = (code + 1) / 2;
+        let magnitude = code.div_ceil(2);
         Ok(if code % 2 == 0 {
             -(magnitude as i32)
         } else {
@@ -992,7 +982,9 @@ fn parse_sps(rbsp: &[u8]) -> Option<SpsInfo> {
             for index in 0..count {
                 let present = reader.read_bit().ok()?;
                 if present != 0 {
-                    reader.skip_scaling_list(if index < 6 { 16 } else { 64 }).ok()?;
+                    reader
+                        .skip_scaling_list(if index < 6 { 16 } else { 64 })
+                        .ok()?;
                 }
             }
         }
@@ -1040,8 +1032,8 @@ fn parse_sps(rbsp: &[u8]) -> Option<SpsInfo> {
     } else {
         2 * (2 - frame_mbs_only_flag)
     };
-    let width = ((pic_width_in_mbs_minus1 + 1) * 16)
-        .saturating_sub((crop_left + crop_right) * crop_unit_x);
+    let width =
+        ((pic_width_in_mbs_minus1 + 1) * 16).saturating_sub((crop_left + crop_right) * crop_unit_x);
     let height = ((2 - frame_mbs_only_flag) * (pic_height_in_map_units_minus1 + 1) * 16)
         .saturating_sub((crop_top + crop_bottom) * crop_unit_y);
 
@@ -1118,7 +1110,10 @@ fn parse_vui(
         };
         let _fixed_frame_rate = reader.read_bit();
         if num_units_in_tick > 0 && time_scale > 0 {
-            *fps = Some(RationalFps::new(time_scale, num_units_in_tick.saturating_mul(2)));
+            *fps = Some(RationalFps::new(
+                time_scale,
+                num_units_in_tick.saturating_mul(2),
+            ));
         }
     }
     let _ = reader.read_bit(); // nal_hrd_parameters_present_flag
@@ -1257,10 +1252,7 @@ impl SegmentProbe {
     /// Validates a normalize segment against the pinned output fingerprint.
     pub fn check_normalize(&self, fingerprint: &OutputFingerprint) -> Result<(), String> {
         if self.video_codec.as_deref() != Some("h264") {
-            return Err(format!(
-                "video codec {:?} is not h264",
-                self.video_codec
-            ));
+            return Err(format!("video codec {:?} is not h264", self.video_codec));
         }
         if self.video_profile.as_deref() != Some(fingerprint.video_profile.as_str()) {
             return Err(format!(
@@ -1283,10 +1275,7 @@ impl SegmentProbe {
         if let Some(fps) = self.fps
             && !fps.approx_eq(fingerprint.fps)
         {
-            return Err(format!(
-                "fps {fps} does not match {}",
-                fingerprint.fps
-            ));
+            return Err(format!("fps {fps} does not match {}", fingerprint.fps));
         }
         if self.pix_fmt.as_deref() != Some(fingerprint.pix_fmt.as_str()) {
             return Err(format!(
@@ -1295,10 +1284,7 @@ impl SegmentProbe {
             ));
         }
         if !fingerprint.b_frames && self.has_b_frames.unwrap_or(1) != 0 {
-            return Err(format!(
-                "has_b_frames {:?} must be 0",
-                self.has_b_frames
-            ));
+            return Err(format!("has_b_frames {:?} must be 0", self.has_b_frames));
         }
         if fingerprint.audio_codec == "aac" {
             if self.audio_codec.as_deref() != Some("aac") {
@@ -1401,7 +1387,10 @@ impl SegmentProbe {
     /// Converts a deep probe into a copy fingerprint.
     pub fn copy_fingerprint(&self) -> CopyFingerprint {
         CopyFingerprint {
-            video_codec: self.video_codec.clone().unwrap_or_else(|| "h264".to_string()),
+            video_codec: self
+                .video_codec
+                .clone()
+                .unwrap_or_else(|| "h264".to_string()),
             video_profile: self.video_profile.clone(),
             video_level: self.video_level.clone(),
             width: self.width,
@@ -1417,7 +1406,9 @@ impl SegmentProbe {
                 }
             }),
             audio_sample_rate: self.audio_sample_rate,
-            audio_channels: self.audio_channels.and_then(|value| u8::try_from(value).ok()),
+            audio_channels: self
+                .audio_channels
+                .and_then(|value| u8::try_from(value).ok()),
         }
     }
 }
@@ -1512,9 +1503,7 @@ pub async fn decode_smoke(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        SpsInfo, TsRequirements, level_name, parse_sps, validate_ts_bytes,
-    };
+    use super::{SpsInfo, TsRequirements, level_name, parse_sps, validate_ts_bytes};
 
     // PPS/SPS/IDR from a tiny baseline H.264 stream would normally be produced
     // by ffmpeg; here we exercise the SPS parser directly with a Main@3.1
@@ -1549,10 +1538,7 @@ mod tests {
     #[test]
     fn rejects_empty_truncated_and_garbage_segments() {
         let req = TsRequirements::default();
-        assert_eq!(
-            validate_ts_bytes(&[], &req).unwrap_err().reason,
-            "empty"
-        );
+        assert_eq!(validate_ts_bytes(&[], &req).unwrap_err().reason, "empty");
         assert_eq!(
             validate_ts_bytes(&[0u8; 100], &req).unwrap_err().reason,
             "truncated"

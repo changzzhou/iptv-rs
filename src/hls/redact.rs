@@ -17,7 +17,10 @@ pub fn redact_url(raw: &str) -> String {
     }
     // Best-effort fallback for non-standard spellings.
     let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
-    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
     if let Some(scheme_end) = without_query.find("://") {
         let prefix_end = scheme_end + 3;
         let rest = &without_query[prefix_end..];
@@ -25,7 +28,12 @@ pub fn redact_url(raw: &str) -> String {
         let authority = &rest[..authority_end];
         if let Some(at) = authority.rfind('@') {
             let host = &authority[at + 1..];
-            return format!("{}{}{}", &without_query[..prefix_end], host, &rest[authority_end..]);
+            return format!(
+                "{}{}{}",
+                &without_query[..prefix_end],
+                host,
+                &rest[authority_end..]
+            );
         }
     }
     without_query.to_string()

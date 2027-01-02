@@ -563,7 +563,10 @@ mod tests {
         });
         writer.push_segment(0, 2.0, now, 0, false);
         let first = writer.poll(now);
-        assert!(!first.ready, "one segment must not publish the first playlist");
+        assert!(
+            !first.ready,
+            "one segment must not publish the first playlist"
+        );
         assert!(first.shown.is_empty());
 
         writer.push_segment(1, 2.0, now + Duration::from_secs(2), 0, false);

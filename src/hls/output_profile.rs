@@ -242,7 +242,9 @@ impl CopyFingerprint {
             .video_codec
             .as_deref()
             .and_then(parse_avc1_profile_level)
-            .map_or((None, None), |(profile, level)| (Some(profile), Some(level)));
+            .map_or((None, None), |(profile, level)| {
+                (Some(profile), Some(level))
+            });
         let audio_codec = metadata.audio_codec.as_deref().map(canonical_audio_codec);
         let fps = metadata.fps.and_then(|fps| {
             if (fps - 29.97).abs() < 0.02 {
@@ -347,7 +349,10 @@ pub fn level_name(level_idc: u8) -> String {
 
 /// Parses an H.264 level label (`3.1`, `4.0`, `31`) into level_idc.
 pub fn level_idc_from_name(value: &str) -> Option<u8> {
-    let cleaned = value.trim().trim_start_matches("level_").trim_start_matches('L');
+    let cleaned = value
+        .trim()
+        .trim_start_matches("level_")
+        .trim_start_matches('L');
     if let Some((major, minor)) = cleaned.split_once('.') {
         let major = major.parse::<u8>().ok()?;
         let minor = minor.parse::<u8>().ok()?;
@@ -493,22 +498,32 @@ mod tests {
         assert_eq!(fp.fps, RationalFps::new(25, 1));
         assert_eq!(fp.pix_fmt, "yuv420p");
         assert_eq!(
-            (fp.video_bitrate_kbps, fp.video_maxrate_kbps, fp.video_bufsize_kbps),
+            (
+                fp.video_bitrate_kbps,
+                fp.video_maxrate_kbps,
+                fp.video_bufsize_kbps
+            ),
             (3200, 4000, 8000)
         );
         assert_eq!((fp.audio_sample_rate, fp.audio_channels), (48_000, 2));
         assert_eq!(fp.audio_bitrate_kbps, 128);
 
-        let mut explicit = Settings::default();
-        explicit.normalize_height = 1080;
-        explicit.normalize_fps = "30000/1001".to_string();
+        let explicit = Settings {
+            normalize_height: 1080,
+            normalize_fps: "30000/1001".to_string(),
+            ..Settings::default()
+        };
         let fp = super::OutputFingerprint::normalize(&explicit, &[]);
         assert_eq!((fp.width, fp.height), (1920, 1080));
         assert_eq!(fp.video_profile, "main");
         assert_eq!(fp.video_level, "4.0");
         assert_eq!(fp.fps, RationalFps::new(30_000, 1001));
         assert_eq!(
-            (fp.video_bitrate_kbps, fp.video_maxrate_kbps, fp.video_bufsize_kbps),
+            (
+                fp.video_bitrate_kbps,
+                fp.video_maxrate_kbps,
+                fp.video_bufsize_kbps
+            ),
             (5000, 6000, 12000)
         );
     }

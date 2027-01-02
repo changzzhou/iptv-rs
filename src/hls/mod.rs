@@ -16,5 +16,5 @@ pub use channel_actor::{
 };
 pub use error::{ErrorAction, ErrorClass};
 pub use output_profile::{CopyFingerprint, OutputFingerprint, VideoStrategy};
-pub use sequence_state::SequenceStateStore;
 pub use registry::Registry;
+pub use sequence_state::SequenceStateStore;
