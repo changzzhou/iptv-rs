@@ -172,6 +172,58 @@ fn is_sensitive_header_name(name: &str) -> bool {
         || lower.starts_with("x-secret")
 }
 
+/// True when a VLC `#EXTVLCOPT:<name>=<value>` option can carry a credential
+/// or a request header value (`http-authorization`, `http-cookie`,
+/// `http-user-agent`, proxy credentials, ...).
+fn is_sensitive_extvlcopt_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.starts_with("http-")
+        || is_sensitive_header_name(&lower)
+        || [
+            "authorization",
+            "cookie",
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "user-agent",
+            "referer",
+            "referrer",
+            "proxy",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// Redacts the value of a sensitive `#EXTVLCOPT:` line while keeping the
+/// option name visible for diagnostics. Matching is case-insensitive and
+/// tolerates leading whitespace, which real subscription bodies contain.
+fn redact_extvlcopt_line(line: &str) -> Option<String> {
+    const PREFIX: &str = "#EXTVLCOPT:";
+    let trimmed = line.trim_start();
+    if trimmed.len() < PREFIX.len()
+        || !trimmed.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+    {
+        return None;
+    }
+    let rest = &trimmed[PREFIX.len()..];
+    let (name, _) = rest.split_once('=')?;
+    if !is_sensitive_extvlcopt_name(name) {
+        return None;
+    }
+    let leading = &line[..line.len() - trimmed.len()];
+    let mut output = String::with_capacity(line.len());
+    output.push_str(leading);
+    output.push_str(&trimmed[..PREFIX.len()]);
+    output.push_str(name.trim());
+    output.push('=');
+    output.push_str(REDACTED);
+    Some(output)
+}
+
 /// Masks the value of credential-like `Name: value` lines while keeping the
 /// header name visible for diagnostics.
 fn redact_header_lines(text: &str) -> String {
@@ -186,6 +238,10 @@ fn redact_header_lines(text: &str) -> String {
             out.push('\n');
         }
         first = false;
+        if let Some(redacted) = redact_extvlcopt_line(line) {
+            out.push_str(&redacted);
+            continue;
+        }
         if let Some((name, _)) = line.split_once(':')
             && is_sensitive_header_name(name)
         {
@@ -350,6 +406,50 @@ mod tests {
         assert!(out.contains("http://example.com/live.m3u8"));
         assert!(out.contains("Authorization: <redacted>"));
         assert!(out.contains("Server returned 503"));
+    }
+
+    #[test]
+    fn extvlcopt_credentials_are_redacted_from_subscription_logs() {
+        let body = "#EXTM3U\n\
+#EXTINF:-1,凤凰中文\n\
+#EXTVLCOPT:http-user-agent=SuperSecretUA\n\
+#EXTVLCOPT:http-cookie=Cookie=session=SuperSecretCookie\n\
+#EXTVLCOPT:http-authorization=Bearer SuperSecretAuth\n\
+#EXTVLCOPT:http-referer=https://user:pass@example.com/live?token=QuerySecret\n\
+#EXTVLCOPT:network-caching=1000\n\
+http://example.com/live.m3u8?token=UrlSecret\n";
+        let redacted = redact_text(body);
+        assert!(!redacted.contains("SuperSecretUA"), "{redacted}");
+        assert!(!redacted.contains("SuperSecretCookie"), "{redacted}");
+        assert!(!redacted.contains("SuperSecretAuth"), "{redacted}");
+        assert!(!redacted.contains("QuerySecret"), "{redacted}");
+        assert!(!redacted.contains("UrlSecret"), "{redacted}");
+        assert!(redacted.contains("#EXTVLCOPT:http-user-agent=<redacted>"));
+        assert!(redacted.contains("#EXTVLCOPT:http-cookie=<redacted>"));
+        assert!(redacted.contains("#EXTVLCOPT:http-authorization=<redacted>"));
+        assert!(redacted.contains("#EXTVLCOPT:http-referer=<redacted>"));
+        assert!(redacted.contains("#EXTVLCOPT:network-caching=1000"));
+        assert!(redacted.contains("http://example.com/live.m3u8"));
+    }
+
+    #[test]
+    fn extvlcopt_redaction_is_case_and_whitespace_tolerant() {
+        let body = "  #extvlcopt:HTTP-AUTHORIZATION = Bearer SpacedSecret\n\
+\t#EXTVLCOPT:http-cookie = sid=CookieSecret\n\
+#EXTVLCOPT:http-user-agent=AgentSecret\n";
+        let redacted = redact_text(body);
+        assert!(!redacted.contains("SpacedSecret"), "{redacted}");
+        assert!(!redacted.contains("CookieSecret"), "{redacted}");
+        assert!(!redacted.contains("AgentSecret"), "{redacted}");
+        assert!(
+            redacted.contains("HTTP-AUTHORIZATION=<redacted>"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("http-cookie=<redacted>"), "{redacted}");
+        assert!(
+            redacted.contains("http-user-agent=<redacted>"),
+            "{redacted}"
+        );
     }
 
     #[test]

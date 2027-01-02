@@ -240,7 +240,10 @@ pub async fn refresh_epg(
             if !config.dry_run {
                 let _ = write_status(&config.output_dir, &status).await;
             }
-            warn!(%error, "EPG refresh failed; update pipeline continues");
+            warn!(
+                error = %crate::secrets::redact_text(&format!("{error:#}")),
+                "EPG refresh failed; update pipeline continues"
+            );
             status
         }
     }
@@ -304,7 +307,11 @@ pub async fn build_epg_document(
                         "{}: {error:#}",
                         crate::secrets::display_url(&source.url)
                     )));
-                    warn!(url = %crate::secrets::display_url(&source.url), %error, "EPG source parse failed");
+                    warn!(
+                        url = %crate::secrets::display_url(&source.url),
+                        error = %crate::secrets::redact_text(&format!("{error:#}")),
+                        "EPG source parse failed"
+                    );
                 }
             },
             Err(error) => {
@@ -313,7 +320,11 @@ pub async fn build_epg_document(
                     "{}: {error:#}",
                     crate::secrets::display_url(&source.url)
                 )));
-                warn!(url = %crate::secrets::display_url(&source.url), %error, "EPG source fetch failed");
+                warn!(
+                    url = %crate::secrets::display_url(&source.url),
+                    error = %crate::secrets::redact_text(&format!("{error:#}")),
+                    "EPG source fetch failed"
+                );
             }
         }
     }

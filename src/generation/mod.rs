@@ -26,6 +26,7 @@ pub use manifest::{
     GENERATION_POINTER_SCHEMA, GENERATIONS_DIR, GenerationArtifacts, GenerationManifest,
     GenerationPointer, MANIFEST_FILE, MirrorSpec, POINTER_FILE,
 };
+pub(crate) use store::acquire_update_lock;
 pub use store::{
     CommitOutcome, GenerationDraft, GenerationFile, LoadedGeneration, RollbackOutcome,
     commit_generation, generation_dir, generation_secret_refs, load_pointer,

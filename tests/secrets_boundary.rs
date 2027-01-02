@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use iptv_rs::catalog::Catalog;
 use iptv_rs::domain::channel::ChannelKey;
 use iptv_rs::domain::source::SourceOrigin;
-use iptv_rs::generation::{load_pointer, rollback_to_generation};
+use iptv_rs::generation::{
+    GenerationArtifacts, GenerationDraft, GenerationFile, commit_generation, load_pointer,
+    repair_mirrors, rollback_to_generation, try_load_current,
+};
 use iptv_rs::secrets::{SECRET_STORE_SCHEMA, SecretStore, display_url};
 use iptv_rs::update::config::UpdateConfig;
 use iptv_rs::update::model::{ChannelPlan, TestStatus, UnmatchedEntry, UpdateCandidate};
@@ -368,4 +371,476 @@ async fn rollback_keeps_old_generation_secrets_and_remirrors() {
         catalog.channel_id_for_key(&channels_a[0].key),
         catalog.channel_id_for_key(&channels_b[0].key)
     );
+}
+
+#[tokio::test]
+async fn subscribe_logs_redact_extvlcopt_credentials_end_to_end() {
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let mut channels = vec![channel("CCTV-1", candidate(RAW_URL, BTreeMap::new()))];
+    let body = format!(
+        "#EXTM3U\n#EXTINF:-1,CCTV-1\n\
+#EXTVLCOPT:http-authorization=Bearer EXTVLCOPT_AUTH_SECRET\n\
+#EXTVLCOPT:http-cookie=Cookie=session=EXTVLCOPT_COOKIE_SECRET\n\
+#EXTVLCOPT:http-user-agent=EXTVLCOPT_UA_SECRET\n\
+{RAW_URL}\n"
+    );
+    let subscriptions = vec![RawSubscription {
+        url: "http://sub.example.invalid/list.m3u".to_string(),
+        body,
+    }];
+    write_outputs(
+        &config,
+        "run-extvlcopt",
+        "2027-01-02 00:00:00",
+        &mut channels,
+        &[],
+        &subscriptions,
+    )
+    .await
+    .expect("write outputs");
+
+    let log_dir = config.output_dir.join("log");
+    assert_no_secret_bytes(
+        &log_dir,
+        &[
+            "EXTVLCOPT_AUTH_SECRET",
+            "EXTVLCOPT_COOKIE_SECRET",
+            "EXTVLCOPT_UA_SECRET",
+            "TOKEN123",
+        ],
+    );
+    assert_no_secret_bytes(
+        &config.output_dir.join("generations"),
+        &[
+            "EXTVLCOPT_AUTH_SECRET",
+            "EXTVLCOPT_COOKIE_SECRET",
+            "EXTVLCOPT_UA_SECRET",
+            "TOKEN123",
+        ],
+    );
+    let subscribe_dir = log_dir.join("subscribe");
+    let mut files = Vec::new();
+    collect_files(&subscribe_dir, &mut files);
+    assert!(!files.is_empty(), "subscribe log copy must exist");
+    let content = fs::read_to_string(&files[0]).expect("subscribe log");
+    assert!(content.contains("#EXTVLCOPT:http-authorization=<redacted>"));
+    assert!(content.contains("#EXTVLCOPT:http-cookie=<redacted>"));
+    assert!(content.contains("#EXTVLCOPT:http-user-agent=<redacted>"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_updates_keep_all_secret_refs_and_generations_rollbackable() {
+    const WORKERS: usize = 6;
+    const CANDIDATES_PER_WORKER: usize = 40;
+
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let output_dir = config.output_dir.clone();
+    let runtime_dir = config.effective_runtime_dir();
+
+    let mut tasks = Vec::new();
+    for worker in 0..WORKERS {
+        let mut worker_config = config.clone();
+        worker_config.output_dir = output_dir.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut channels = Vec::new();
+            for index in 0..CANDIDATES_PER_WORKER {
+                let url = format!(
+                    "http://example.invalid/worker-{worker}/candidate-{index}.m3u8?token=secret-{worker}-{index}"
+                );
+                channels.push(channel(
+                    &format!("CONCURRENT-{worker}-{index}"),
+                    candidate(&url, BTreeMap::new()),
+                ));
+            }
+            let run_id = format!("run-concurrent-{worker}");
+            write_outputs(
+                &worker_config,
+                &run_id,
+                "2027-01-02 00:00:00",
+                &mut channels,
+                &[],
+                &[],
+            )
+            .await
+            .unwrap_or_else(|error| panic!("worker {worker} update failed: {error:#}"));
+            run_id
+        }));
+    }
+
+    for task in tasks {
+        task.await.expect("worker join");
+    }
+
+    // Every concurrent update merged into the shared secret store: none of the
+    // earlier writers' entries were overwritten by a stale snapshot.
+    let store = SecretStore::load(&SecretStore::path(&runtime_dir)).expect("secret store");
+    assert_eq!(
+        store.len(),
+        WORKERS * CANDIDATES_PER_WORKER,
+        "concurrent updates lost secret store entries"
+    );
+
+    // The two most recently committed generations can both be rolled back to:
+    // their full candidate pools still resolve against the merged store.
+    let pointer = load_pointer(&output_dir)
+        .expect("pointer")
+        .expect("current pointer");
+    let previous = pointer
+        .previous_run_id
+        .clone()
+        .expect("second retained generation");
+    let targets = vec![pointer.run_id.clone(), previous];
+    for run_id in &targets {
+        let outcome = rollback_to_generation(&output_dir, run_id)
+            .unwrap_or_else(|error| panic!("rollback to {run_id} failed: {error:#}"));
+        assert_eq!(&outcome.run_id, run_id);
+    }
+}
+
+#[tokio::test]
+async fn missing_secret_ref_refuses_generation_commit_and_keeps_pointer() {
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let mut channels = vec![channel("CCTV-1", candidate(RAW_URL, BTreeMap::new()))];
+    run_write(&config, "run-good", &mut channels).await;
+
+    let output = &config.output_dir;
+    let loaded = try_load_current(output)
+        .expect("load current")
+        .expect("current generation");
+    assert_eq!(loaded.manifest.run_id, "run-good");
+    let mut pool = Catalog::load(output, None)
+        .expect("catalog")
+        .full_pool()
+        .expect("pool")
+        .clone();
+    pool.run_id = "run-missing-secret".to_string();
+    pool.channels[0].candidates[0].secret_ref = "cand:missing-secret".to_string();
+    pool.channels[0].candidates[0].candidate_id = "missing-secret".to_string();
+
+    let mut draft = GenerationDraft::new(
+        "run-missing-secret",
+        "2027-01-02 00:00:00",
+        loaded.manifest.identity.clone(),
+        loaded.manifest.secret_store.clone(),
+    );
+    draft.files.push(GenerationFile::new(
+        "data/candidate-pool.v1.json",
+        serde_json::to_vec_pretty(&pool).expect("pool json"),
+    ));
+    draft.artifacts = GenerationArtifacts {
+        candidate_pool: Some("data/candidate-pool.v1.json".to_string()),
+        ..GenerationArtifacts::default()
+    };
+
+    let store = SecretStore::load(&SecretStore::path(&config.effective_runtime_dir()))
+        .expect("secret store");
+    let error = commit_generation(output, draft, &store)
+        .expect_err("missing secret_ref must refuse to commit");
+    assert!(
+        format!("{error:#}").contains("missing")
+            && format!("{error:#}").contains("cand:missing-secret"),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(
+        load_pointer(output)
+            .expect("pointer")
+            .expect("current pointer")
+            .run_id,
+        "run-good",
+        "previous committed pointer must remain unchanged"
+    );
+    assert!(
+        !output
+            .join("generations")
+            .join("run-missing-secret")
+            .exists(),
+        "failed generation must not be left visible"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_waits_for_the_shared_update_lock() {
+    use std::os::unix::io::AsRawFd;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let output = config.output_dir.clone();
+
+    let mut seed_channels = vec![channel(
+        "CCTV-1",
+        candidate(
+            "http://example.invalid/seed.m3u8?token=SEED",
+            BTreeMap::new(),
+        ),
+    )];
+    run_write(&config, "run-seed", &mut seed_channels).await;
+
+    // Hold the same `.update.lock` path that write_outputs/rollback/repair use.
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(output.join(".update.lock"))
+        .expect("open .update.lock");
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "test must hold .update.lock");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut worker_config = config.clone();
+    worker_config.output_dir = output.clone();
+    let worker_thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut channels = vec![channel(
+            "CCTV-1",
+            candidate("http://example.invalid/new.m3u8?token=NEW", BTreeMap::new()),
+        )];
+        let result = runtime.block_on(write_outputs(
+            &worker_config,
+            "run-after-lock",
+            "2027-01-02 00:00:00",
+            &mut channels,
+            &[],
+            &[],
+        ));
+        let _ = done_tx.send(result.is_ok());
+        result
+    });
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "write_outputs (update) did not wait for the shared .update.lock"
+    );
+    assert_eq!(load_pointer(&output).unwrap().unwrap().run_id, "run-seed");
+
+    drop(lock_file);
+    worker_thread
+        .join()
+        .expect("update thread")
+        .expect("update after lock release");
+    assert_eq!(
+        load_pointer(&output).unwrap().unwrap().run_id,
+        "run-after-lock"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_and_repair_serialize_on_the_same_update_lock() {
+    use std::os::unix::io::AsRawFd;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let output = config.output_dir.clone();
+    let runtime = config.effective_runtime_dir();
+
+    let mut old_channels = vec![channel(
+        "CCTV-1",
+        candidate("http://example.invalid/old.m3u8?token=OLD", BTreeMap::new()),
+    )];
+    run_write(&config, "run-old", &mut old_channels).await;
+    let mut current_channels = vec![channel(
+        "CCTV-1",
+        candidate(
+            "http://example.invalid/current.m3u8?token=CURRENT",
+            BTreeMap::new(),
+        ),
+    )];
+    run_write(&config, "run-current", &mut current_channels).await;
+    assert_eq!(
+        load_pointer(&output).unwrap().unwrap().run_id,
+        "run-current"
+    );
+
+    // Hold `.update.lock` to model an in-flight update's critical section.
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(output.join(".update.lock"))
+        .expect("open .update.lock");
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "test must hold .update.lock");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let rollback_output = output.clone();
+    let rollback_done = done_tx.clone();
+    let rollback_thread = std::thread::spawn(move || {
+        let result = rollback_to_generation(&rollback_output, "run-old");
+        let _ = rollback_done.send(result.is_ok());
+        result
+    });
+    let repair_output = output.clone();
+    let repair_thread = std::thread::spawn(move || {
+        let result = repair_mirrors(&repair_output);
+        let _ = done_tx.send(result.is_ok());
+        result
+    });
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "rollback/repair-mirrors ran while .update.lock was held by an update"
+    );
+
+    // Still under `.update.lock`, commit a new generation like the in-flight
+    // update would at the end of its critical section.
+    let loaded = try_load_current(&output).unwrap().unwrap();
+    let mut pool = Catalog::load(&output, None)
+        .expect("catalog")
+        .full_pool()
+        .expect("pool")
+        .clone();
+    pool.run_id = "run-inflight".to_string();
+    let mut draft = GenerationDraft::new(
+        "run-inflight",
+        "2027-01-02 00:00:00",
+        loaded.manifest.identity.clone(),
+        loaded.manifest.secret_store.clone(),
+    );
+    draft.files.push(GenerationFile::new(
+        "data/candidate-pool.v1.json",
+        serde_json::to_vec_pretty(&pool).expect("pool json"),
+    ));
+    draft.artifacts = GenerationArtifacts {
+        candidate_pool: Some("data/candidate-pool.v1.json".to_string()),
+        ..GenerationArtifacts::default()
+    };
+    let store = SecretStore::load(&SecretStore::path(&runtime)).expect("secret store");
+    commit_generation(&output, draft, &store).expect("in-flight commit");
+    assert_eq!(
+        load_pointer(&output).unwrap().unwrap().run_id,
+        "run-inflight"
+    );
+
+    // Release the shared lock: the queued rollback/repair now run after the
+    // in-flight commit and the rollback must win the final pointer.
+    drop(lock_file);
+    rollback_thread
+        .join()
+        .expect("rollback thread")
+        .expect("rollback after update lock release");
+    repair_thread
+        .join()
+        .expect("repair thread")
+        .expect("repair after update lock release");
+    assert_eq!(
+        load_pointer(&output).unwrap().unwrap().run_id,
+        "run-old",
+        "an in-flight update must not overwrite a rollback queued behind the same lock"
+    );
+    let result_txt = fs::read_to_string(output.join("result.txt")).expect("result.txt");
+    assert!(
+        result_txt.contains("OLD"),
+        "mirrors must match the rolled-back generation: {result_txt}"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_secret_store_fails_closed_and_preserves_old_generation_rollback() {
+    let directory = tempdir().expect("temp dir");
+    let config = test_config(directory.path());
+    let output = config.output_dir.clone();
+    let runtime = config.effective_runtime_dir();
+    let secret_path = SecretStore::path(&runtime);
+
+    let old_url = "http://example.invalid/old.m3u8?token=OLDTOKEN";
+    let mut old_channels = vec![channel("CCTV-1", candidate(old_url, BTreeMap::new()))];
+    let old_candidate_id = old_channels[0].candidates[0].id.clone();
+    run_write(&config, "run-old", &mut old_channels).await;
+    let valid_store_bytes = fs::read(&secret_path).expect("valid store bytes");
+
+    // 1. Unparseable JSON: write_outputs must fail closed and leave the file,
+    //    pointer and old generation untouched.
+    let invalid = b"{ this is not valid json".to_vec();
+    fs::write(&secret_path, &invalid).expect("corrupt store");
+    let mut new_channels = vec![channel(
+        "CCTV-1",
+        candidate(
+            "http://example.invalid/new.m3u8?token=NEWTOKEN",
+            BTreeMap::new(),
+        ),
+    )];
+    let error = write_outputs(
+        &config,
+        "run-new-corrupt",
+        "2027-01-02 00:00:00",
+        &mut new_channels,
+        &[],
+        &[],
+    )
+    .await
+    .expect_err("corrupt secret store must fail closed");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("secret store") && message.contains("refusing to overwrite"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        !message.contains("OLDTOKEN"),
+        "error must not leak secrets: {message}"
+    );
+    assert_eq!(
+        fs::read(&secret_path).expect("store read"),
+        invalid,
+        "corrupt secret store must not be replaced by an empty store"
+    );
+    assert_eq!(load_pointer(&output).unwrap().unwrap().run_id, "run-old");
+    assert!(!output.join("generations").join("run-new-corrupt").exists());
+
+    // 2. Checksum tamper (valid JSON, invalid payload checksum): same
+    //    fail-closed behavior.
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&valid_store_bytes).expect("valid store json");
+    let secret_ref = SecretStore::secret_ref(&old_candidate_id);
+    document["entries"][&secret_ref]["url"] = serde_json::json!("http://evil.invalid/tampered");
+    let tampered = serde_json::to_vec(&document).expect("tampered json");
+    fs::write(&secret_path, &tampered).expect("write tampered store");
+    let mut new_channels = vec![channel(
+        "CCTV-1",
+        candidate(
+            "http://example.invalid/new2.m3u8?token=NEWTOKEN2",
+            BTreeMap::new(),
+        ),
+    )];
+    let error = write_outputs(
+        &config,
+        "run-new-tampered",
+        "2027-01-02 00:00:00",
+        &mut new_channels,
+        &[],
+        &[],
+    )
+    .await
+    .expect_err("checksum-tampered secret store must fail closed");
+    assert!(
+        format!("{error:#}").contains("secret store"),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(
+        fs::read(&secret_path).expect("store read"),
+        tampered,
+        "tampered secret store must not be overwritten"
+    );
+    assert_eq!(load_pointer(&output).unwrap().unwrap().run_id, "run-old");
+
+    // 3. Restore the original valid store: the older generation is still
+    //    rollback-able and still resolves its original secret.
+    fs::write(&secret_path, &valid_store_bytes).expect("restore store");
+    let outcome = rollback_to_generation(&output, "run-old").expect("rollback run-old");
+    assert_eq!(outcome.run_id, "run-old");
+    let catalog = Catalog::load(&output, None).expect("catalog after rollback");
+    assert!(catalog.secret_missing().is_empty());
+    assert_eq!(catalog.channels()[0].candidates[0].url, old_url);
 }

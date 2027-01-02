@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use gate_a_support::*;
-use iptv_rs::config::TranscodeMode;
+use iptv_rs::config::{Settings, TranscodeMode};
 use iptv_rs::domain::source::SourceMetadata;
 use serde_json::Value;
 
@@ -868,6 +868,94 @@ async fn failed_idle_recovers_in_background_and_stops_after_idle_timeout() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    app.stop().await;
+    fake.stop().await;
+}
+
+/// Gate A SLO regression: tv_fast's default 1.5s wait is deliberately
+/// non-blocking. A cold /hls request returns 503 + Retry-After at ~1.5s
+/// (never blocking for 10s/30s), the producer keeps starting in the
+/// background, and a later request receives the publishable playlist (200).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tv_fast_default_playlist_wait_returns_retryable_503_then_recovers() {
+    let directory = tempdir();
+    let source_dir = directory.path().join("source");
+    std::fs::create_dir_all(&source_dir).expect("source dir");
+    let segments = generate_source_segments(&source_dir, "h264");
+    let (fake, _primary, _backup) = spawn_fake_hls(segments, 4).await;
+
+    let (channel, ids) = make_channel(
+        "TVFAST",
+        "Cold-Start",
+        vec![format!("{}/source/primary/index.m3u8", fake.base_url)],
+    );
+    let output_dir = directory.path().join("output");
+    std::fs::create_dir_all(&output_dir).expect("output dir");
+    let mut settings = base_settings(&output_dir, TranscodeMode::Normalize);
+    settings.apply_tv_fast_profile();
+    settings.runtime_dir = Some(output_dir.join("runtime"));
+    settings.idle_seconds = 30.0;
+    settings.first_segment_timeout_seconds = 6.0;
+    settings.stall_timeout_seconds = 3.0;
+    assert!(
+        (settings.playlist_wait_seconds - 1.5).abs() < f64::EPSILON,
+        "tv_fast default playlist wait must stay at 1.5s"
+    );
+    assert_eq!(
+        settings.playlist_wait_seconds,
+        Settings::default().playlist_wait_seconds,
+        "test must exercise the shipped tv_fast default"
+    );
+
+    let app = RunningApp::start(
+        settings,
+        iptv_rs::catalog::Catalog::from_channels(vec![channel]),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let playlist_url = format!("{}/hls/{}.m3u8", app.base_url, ids[0]);
+
+    let started = Instant::now();
+    let first = client
+        .get(&playlist_url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .expect("first cold /hls request must complete");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        first.status().as_u16(),
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        "cold first /hls must return a retryable 503 at the 1.5s SLO"
+    );
+    assert!(
+        first.headers().contains_key("retry-after"),
+        "503 response must carry Retry-After"
+    );
+    let body = first.text().await.expect("first 503 body");
+    assert!(
+        body.contains("playlist_not_ready") || body.contains("startup_timeout"),
+        "unexpected 503 body: {body}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(1200),
+        "first request returned before the configured 1.5s wait: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "first request blocked past the 1.5s SLO: {elapsed:?}"
+    );
+
+    // The producer started by the first request keeps running in the
+    // background; retrying gets the playlist without another cold start.
+    let recovered = wait_for_playlist_200(&client, &playlist_url, Duration::from_secs(20)).await;
+    assert_eq!(recovered.status().as_u16(), StatusCode::OK.as_u16());
+    let recovered_body = recovered.bytes().await.expect("recovered playlist body");
+    assert!(
+        !recovered_body.is_empty(),
+        "recovered playlist must not be empty"
+    );
 
     app.stop().await;
     fake.stop().await;

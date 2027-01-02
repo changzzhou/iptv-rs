@@ -21,6 +21,8 @@ use iptv_rs::generation::{
     GenerationArtifacts, GenerationDraft, GenerationFile, commit_generation, load_pointer,
     rollback_to_generation_with_runtime_dir, try_load_current,
 };
+use iptv_rs::hls::registry::Registry;
+use iptv_rs::hls::sequence_state::{SequenceStateStore, resolve_state_dir};
 use iptv_rs::hls::ts_validate::{TsRequirements, validate_ts_bytes};
 use iptv_rs::identity::IdentitySnapshotMeta;
 use iptv_rs::secrets::SecretStore;
@@ -999,4 +1001,82 @@ async fn auto_copy_verification_never_delays_first_hls_request() {
     app.stop().await;
     fake_primary.stop().await;
     fake_backup.stop().await;
+}
+
+/// Review item 4: if a catalog swap fails after spawning some actors, those
+/// actors must be cleaned up (RAII) and their sequence-state flock released;
+/// otherwise the next reload can never open the store for those channels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_reload_cleans_up_spawned_actors_and_releases_sequence_locks() {
+    let directory = tempdir();
+    let output = directory.path().join("output");
+    let runtime = directory.path().join("runtime");
+    fs::create_dir_all(&output).expect("output dir");
+    fs::create_dir_all(&runtime).expect("runtime dir");
+    let config = local_config(&output, &runtime);
+
+    let url_a = "http://example.invalid/a.m3u8".to_string();
+    let url_b = "http://example.invalid/b.m3u8".to_string();
+    let mut channels = vec![
+        plan("CCTV", "A", std::slice::from_ref(&url_a)),
+        plan("CCTV", "B", std::slice::from_ref(&url_b)),
+    ];
+    write_run(&config, "run-two-channels", &mut channels).await;
+    let key_a = ChannelKey::from_names("CCTV", "A");
+    let actor_id_a = channels[0]
+        .channel_id
+        .clone()
+        .expect("channel A canonical id");
+    let actor_id_b = channels[1]
+        .channel_id
+        .clone()
+        .expect("channel B canonical id");
+
+    // Make B's actor directory uncreatable: runtime/hls/<B actor id> is a
+    // regular file, so `create_dir_all(.../segments)` fails after A has spawned.
+    fs::create_dir_all(runtime.join("hls")).expect("hls root");
+    fs::write(runtime.join("hls").join(&actor_id_b), b"not a directory").expect("blocker file");
+
+    let mut settings = base_settings(&output, TranscodeMode::Normalize);
+    settings.runtime_dir = Some(runtime.clone());
+    settings.persist_sequence_state = true;
+    settings.sequence_reservation_block = 128;
+    settings.poll_interval_ms = 20;
+    settings.playlist_wait_seconds = 0.1;
+
+    let registry = Registry::new(settings.clone(), Catalog::from_channels(Vec::new()))
+        .await
+        .expect("empty registry");
+    let error = registry
+        .reload_now()
+        .await
+        .expect_err("reload must fail while spawning channel B");
+    assert!(
+        format!("{error:#}")
+            .to_ascii_lowercase()
+            .contains("directory")
+            || format!("{error:#}")
+                .to_ascii_lowercase()
+                .contains("os error"),
+        "unexpected reload error: {error:#}"
+    );
+    assert!(
+        registry.channel(&key_a).is_none(),
+        "failed reload must not install a partial runtime"
+    );
+
+    // No orphan actor may still hold A's sequence-state flock.
+    let state_dir = resolve_state_dir(
+        &settings.effective_runtime_dir(),
+        settings.state_dir.as_deref(),
+    );
+    let lock_check =
+        SequenceStateStore::open(&state_dir, &actor_id_a, settings.sequence_reservation_block);
+    assert!(
+        lock_check.is_ok(),
+        "failed reload leaked an actor still holding the sequence lock: {:?}",
+        lock_check.err()
+    );
+    drop(lock_check);
+    registry.shutdown_all().await;
 }

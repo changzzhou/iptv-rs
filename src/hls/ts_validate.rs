@@ -1082,68 +1082,107 @@ fn parse_vui(
     fps: &mut Option<RationalFps>,
     max_num_reorder_frames: &mut Option<u32>,
 ) {
-    let Ok(aspect_ratio_present) = reader.read_bit() else {
+    let Some((parsed_fps, parsed_max_num_reorder_frames)) = parse_vui_fields(reader) else {
         return;
     };
+    if parsed_fps.is_some() {
+        *fps = parsed_fps;
+    }
+    if parsed_max_num_reorder_frames.is_some() {
+        *max_num_reorder_frames = parsed_max_num_reorder_frames;
+    }
+}
+
+/// Parses the full H.264 VUI payload, including optional HRD parameters and
+/// the bitstream-restriction block, so `max_num_reorder_frames` (the actual
+/// B-frame/reorder signal) is no longer ignored by the TS validator.
+fn parse_vui_fields(reader: &mut BitReader<'_>) -> Option<(Option<RationalFps>, Option<u32>)> {
+    let aspect_ratio_present = reader.read_bit().ok()?;
     if aspect_ratio_present != 0 {
-        let Ok(aspect_ratio_idc) = reader.read_bits(8) else {
-            return;
-        };
+        let aspect_ratio_idc = reader.read_bits(8).ok()?;
         if aspect_ratio_idc == 255 {
-            let _ = reader.read_bits(16);
-            let _ = reader.read_bits(16);
+            let _ = reader.read_bits(16).ok()?;
+            let _ = reader.read_bits(16).ok()?;
         }
     }
-    let Ok(overscan_present) = reader.read_bit() else {
-        return;
-    };
+    let overscan_present = reader.read_bit().ok()?;
     if overscan_present != 0 {
-        let _ = reader.read_bit();
+        let _ = reader.read_bit().ok()?;
     }
-    let Ok(video_signal_present) = reader.read_bit() else {
-        return;
-    };
+    let video_signal_present = reader.read_bit().ok()?;
     if video_signal_present != 0 {
-        let _ = reader.read_bits(3);
-        let _ = reader.read_bit();
-        let Ok(colour_description_present) = reader.read_bit() else {
-            return;
-        };
+        let _ = reader.read_bits(3).ok()?;
+        let _ = reader.read_bit().ok()?;
+        let colour_description_present = reader.read_bit().ok()?;
         if colour_description_present != 0 {
-            let _ = reader.read_bits(8);
-            let _ = reader.read_bits(8);
-            let _ = reader.read_bits(8);
+            let _ = reader.read_bits(8).ok()?;
+            let _ = reader.read_bits(8).ok()?;
+            let _ = reader.read_bits(8).ok()?;
         }
     }
-    let Ok(chroma_loc_present) = reader.read_bit() else {
-        return;
-    };
+    let chroma_loc_present = reader.read_bit().ok()?;
     if chroma_loc_present != 0 {
-        let _ = reader.read_ue();
-        let _ = reader.read_ue();
+        let _ = reader.read_ue().ok()?;
+        let _ = reader.read_ue().ok()?;
     }
-    let Ok(timing_present) = reader.read_bit() else {
-        return;
-    };
+    let timing_present = reader.read_bit().ok()?;
+    let mut fps = None;
     if timing_present != 0 {
-        let Ok(num_units_in_tick) = reader.read_bits(32) else {
-            return;
-        };
-        let Ok(time_scale) = reader.read_bits(32) else {
-            return;
-        };
-        let _fixed_frame_rate = reader.read_bit();
+        let num_units_in_tick = reader.read_bits(32).ok()?;
+        let time_scale = reader.read_bits(32).ok()?;
+        let _fixed_frame_rate = reader.read_bit().ok()?;
         if num_units_in_tick > 0 && time_scale > 0 {
-            *fps = Some(RationalFps::new(
+            fps = Some(RationalFps::new(
                 time_scale,
                 num_units_in_tick.saturating_mul(2),
             ));
         }
     }
-    let _ = reader.read_bit(); // nal_hrd_parameters_present_flag
-    // Full HRD parsing is unnecessary for the gate; only read the bitstream
-    // restriction when it is reachable without skipping HRD payloads.
-    let _ = max_num_reorder_frames;
+    let nal_hrd_present = reader.read_bit().ok()?;
+    if nal_hrd_present != 0 {
+        skip_hrd_parameters(reader)?;
+    }
+    let vcl_hrd_present = reader.read_bit().ok()?;
+    if vcl_hrd_present != 0 {
+        skip_hrd_parameters(reader)?;
+    }
+    if nal_hrd_present != 0 || vcl_hrd_present != 0 {
+        let _low_delay_hrd_flag = reader.read_bit().ok()?;
+    }
+    let _pic_struct_present = reader.read_bit().ok()?;
+    let bitstream_restriction_present = reader.read_bit().ok()?;
+    let mut max_num_reorder_frames = None;
+    if bitstream_restriction_present != 0 {
+        let _motion_vectors_over_pic_boundaries = reader.read_bit().ok()?;
+        let _max_bytes_per_pic_denom = reader.read_ue().ok()?;
+        let _max_bits_per_mb_denom = reader.read_ue().ok()?;
+        let _log2_max_mv_length_horizontal = reader.read_ue().ok()?;
+        let _log2_max_mv_length_vertical = reader.read_ue().ok()?;
+        max_num_reorder_frames = Some(reader.read_ue().ok()?);
+        let _max_dec_frame_buffering = reader.read_ue().ok()?;
+    }
+    Some((fps, max_num_reorder_frames))
+}
+
+fn skip_hrd_parameters(reader: &mut BitReader<'_>) -> Option<()> {
+    let cpb_cnt_minus1 = reader.read_ue().ok()?;
+    // H.264 limits cpb_cnt_minus1 to 31; reject malformed streams instead of
+    // looping a huge count.
+    if cpb_cnt_minus1 > 31 {
+        return None;
+    }
+    let _bit_rate_scale = reader.read_bits(4).ok()?;
+    let _cpb_size_scale = reader.read_bits(4).ok()?;
+    for _ in 0..=cpb_cnt_minus1 {
+        let _bit_rate_value_minus1 = reader.read_ue().ok()?;
+        let _cpb_size_value_minus1 = reader.read_ue().ok()?;
+        let _cbr_flag = reader.read_bit().ok()?;
+    }
+    let _initial_cpb_removal_delay_length_minus1 = reader.read_bits(5).ok()?;
+    let _cpb_removal_delay_length_minus1 = reader.read_bits(5).ok()?;
+    let _dpb_output_delay_length_minus1 = reader.read_bits(5).ok()?;
+    let _time_offset_length = reader.read_bits(5).ok()?;
+    Some(())
 }
 
 fn parse_adts(es: &[u8]) -> Option<AdtsInfo> {
@@ -1295,8 +1334,10 @@ impl SegmentProbe {
         probe
     }
 
-    /// Validates a normalize segment against the pinned output fingerprint.
-    pub fn check_normalize(&self, fingerprint: &OutputFingerprint) -> Result<(), String> {
+    /// Validates only the video half of the pinned normalize fingerprint.
+    /// Used by the startup QSV smoke test, where the smoke source has no
+    /// audio stream.
+    pub fn check_video_normalize(&self, fingerprint: &OutputFingerprint) -> Result<(), String> {
         if self.video_codec.as_deref() != Some("h264") {
             return Err(format!("video codec {:?} is not h264", self.video_codec));
         }
@@ -1332,6 +1373,12 @@ impl SegmentProbe {
         if !fingerprint.b_frames && self.has_b_frames.unwrap_or(1) != 0 {
             return Err(format!("has_b_frames {:?} must be 0", self.has_b_frames));
         }
+        Ok(())
+    }
+
+    /// Validates a normalize segment against the pinned output fingerprint.
+    pub fn check_normalize(&self, fingerprint: &OutputFingerprint) -> Result<(), String> {
+        self.check_video_normalize(fingerprint)?;
         if fingerprint.audio_codec == "aac" {
             if self.audio_codec.as_deref() != Some("aac") {
                 return Err(format!("audio codec {:?} is not aac", self.audio_codec));
@@ -1563,7 +1610,9 @@ pub async fn decode_smoke(
 
 #[cfg(test)]
 mod tests {
-    use super::{SpsInfo, TsRequirements, level_name, parse_sps, validate_ts_bytes};
+    use super::{SegmentProbe, SpsInfo, TsRequirements, level_name, parse_sps, validate_ts_bytes};
+    use crate::config::Settings;
+    use crate::hls::output_profile::{OutputFingerprint, RationalFps};
 
     // PPS/SPS/IDR from a tiny baseline H.264 stream would normally be produced
     // by ffmpeg; here we exercise the SPS parser directly with a Main@3.1
@@ -1617,5 +1666,63 @@ mod tests {
         let rbsp = super::rbsp_from_nal(MAIN_31_720P_SPS).unwrap();
         let sps: SpsInfo = parse_sps(&rbsp).unwrap();
         assert_eq!(super::sps_pix_fmt(&sps), "yuv420p");
+    }
+
+    // Main@3.1 1280x720 25fps libx264 SPS with `-bf 2`: VUI contains HRD
+    // parameters and a bitstream-restriction block with
+    // max_num_reorder_frames = 2.
+    const MAIN_31_720P_BF2_SPS: &[u8] = &[
+        0x67, 0x4d, 0x40, 0x1f, 0xec, 0xa0, 0x28, 0x02, 0xdd, 0x80, 0x88, 0x00, 0x00, 0x03, 0x00,
+        0x08, 0x00, 0x00, 0x03, 0x01, 0x90, 0x78, 0xc1, 0x8c, 0xb0,
+    ];
+
+    #[test]
+    fn video_normalize_probe_rejects_qsv_fps_and_b_frame_mismatches() {
+        let fingerprint = OutputFingerprint::normalize(&Settings::default(), &[]);
+        let mut probe = SegmentProbe {
+            video_codec: Some("h264".to_string()),
+            video_profile: Some("main".to_string()),
+            video_level: Some("3.1".to_string()),
+            width: Some(1280),
+            height: Some(720),
+            pix_fmt: Some("yuv420p".to_string()),
+            fps: Some(RationalFps::new(25, 1)),
+            has_b_frames: Some(0),
+            ..SegmentProbe::default()
+        };
+        probe
+            .check_video_normalize(&fingerprint)
+            .expect("matching video fingerprint");
+
+        // The production QSV regression produced source/30fps VUI timing
+        // instead of the pinned 25fps fingerprint.
+        probe.fps = Some(RationalFps::new(30, 1));
+        assert!(
+            probe
+                .check_video_normalize(&fingerprint)
+                .expect_err("fps mismatch must be rejected")
+                .contains("fps")
+        );
+        probe.fps = Some(RationalFps::new(25, 1));
+        probe.has_b_frames = Some(2);
+        assert!(
+            probe
+                .check_video_normalize(&fingerprint)
+                .expect_err("B-frame mismatch must be rejected")
+                .contains("has_b_frames")
+        );
+    }
+
+    #[test]
+    fn parses_vui_bitstream_restriction_max_num_reorder_frames() {
+        let rbsp = super::rbsp_from_nal(MAIN_31_720P_BF2_SPS).expect("valid nal");
+        let sps = parse_sps(&rbsp).expect("sps must parse");
+        let fps = sps.fps.expect("VUI timing info");
+        assert_eq!((fps.num, fps.den), (25, 1));
+        assert_eq!(
+            sps.max_num_reorder_frames,
+            Some(2),
+            "VUI bitstream restriction must be parsed through optional HRD fields"
+        );
     }
 }

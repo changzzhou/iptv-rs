@@ -437,6 +437,11 @@ impl Settings {
         self.same_source_retries = 3;
         self.failed_idle_retry_initial_seconds = 2.0;
         self.failed_idle_retry_max_seconds = 300.0;
+        // Owner-approved Gate A SLO: the first /hls request waits at most
+        // 1.5s, then returns a retryable 503 + Retry-After while the producer
+        // keeps starting in the background. Production can override this
+        // temporarily with IPTV_RS_PLAYLIST_WAIT_SECONDS; do not change the
+        // default SLO here.
         self.playlist_wait_seconds = 1.5;
         self.startup_timeout_seconds = 20.0;
         self.copy_min_verified_candidates = 2;

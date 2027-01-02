@@ -532,17 +532,9 @@ impl IdentityRegistry {
             let choice = decide(&matches[obs_index], &claimants);
             match choice {
                 Choice::NoMatch => {
-                    if shared_url[obs_index] {
-                        self.push_pending(
-                            PendingKind::SameUrlMultiChannel,
-                            observation,
-                            &[],
-                            Some("source URL is shared with another observed channel".to_string()),
-                            &now,
-                            &mut result,
-                        );
-                        assignments.insert(observation.channel_key.clone(), None);
-                    } else if duplicate_name[obs_index] {
+                    if duplicate_name[obs_index] {
+                        // Two channels with the same name are genuinely
+                        // ambiguous and require owner confirmation.
                         self.push_pending(
                             PendingKind::DuplicateName,
                             observation,
@@ -555,6 +547,25 @@ impl IdentityRegistry {
                         );
                         assignments.insert(observation.channel_key.clone(), None);
                     } else {
+                        if shared_url[obs_index] {
+                            // A shared upstream URL must not merge or drop
+                            // channels: each observed channel keeps its own
+                            // canonical channel id and can route its own
+                            // `/hls/<channel_id>.m3u8` stream. Keep the audit
+                            // hint for operators so shared-URL channels remain
+                            // visible in pending/ambiguity reports.
+                            self.push_pending(
+                                PendingKind::SameUrlMultiChannel,
+                                observation,
+                                &[],
+                                Some(
+                                    "source URL is shared with another observed channel; minting independent canonical channel ids"
+                                        .to_string(),
+                                ),
+                                &now,
+                                &mut result,
+                            );
+                        }
                         let channel_id = self.mint_record(
                             observation,
                             &observation_aliases[obs_index],

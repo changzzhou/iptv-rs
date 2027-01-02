@@ -14,7 +14,9 @@ use crate::domain::source::{
     CANDIDATE_POOL_SCHEMA, CandidatePool, CandidateRecord, ChannelCandidatePool, SourceMetadata,
     SourceOrigin,
 };
-use crate::generation::{GenerationArtifacts, GenerationDraft, GenerationFile, commit_generation};
+use crate::generation::{
+    GenerationArtifacts, GenerationDraft, GenerationFile, acquire_update_lock, commit_generation,
+};
 use crate::identity::{ChannelObservation, IdentityRegistry};
 use crate::logo::detect_local_logo;
 use crate::secrets::{SecretEntry, SecretStore, display_url, source_fingerprint, url_hash};
@@ -70,6 +72,28 @@ pub async fn write_outputs(
             )
         })?;
 
+    // Serialize the whole read-modify-write critical section across update
+    // processes/runs: identity registry, restricted secret store and the
+    // generation commit. Acquiring the lock on the blocking pool keeps the
+    // async runtime responsive while another update holds it.
+    let lock_dir = config.output_dir.clone();
+    let _update_lock = tokio::task::spawn_blocking(move || acquire_update_lock(&lock_dir))
+        .await
+        .context("update lock task failed")??;
+
+    // 0. Load the restricted secret store before mutating anything. A missing
+    //    file is the normal first-run case; an existing but unreadable or
+    //    corrupt store must fail closed — replacing it with an empty store
+    //    would silently strip secrets needed to roll back older generations.
+    let runtime_dir = config.effective_runtime_dir();
+    let secret_path = SecretStore::path(&runtime_dir);
+    let mut secrets = SecretStore::load(&secret_path).with_context(|| {
+        format!(
+            "existing secret store {} is unreadable or corrupt; refusing to overwrite it (restore the file or a valid backup and retry)",
+            secret_path.display()
+        )
+    })?;
+
     // 1. Identity registry: opaque, persistent channel ids independent of the
     //    output generation. Never recomputed per update.
     let observations = build_channel_observations(channels);
@@ -84,20 +108,9 @@ pub async fn write_outputs(
     }
 
     // 2. Restricted secret store: raw URLs and headers never enter the
-    //    generation, mirrors, logs or public metadata.
-    let runtime_dir = config.effective_runtime_dir();
-    let secret_path = SecretStore::path(&runtime_dir);
-    let mut secrets = match SecretStore::load(&secret_path) {
-        Ok(store) => store,
-        Err(error) => {
-            warn!(
-                path = %secret_path.display(),
-                error = %format!("{error:#}"),
-                "existing secret store is unreadable; starting a fresh store"
-            );
-            SecretStore::empty()
-        }
-    };
+    //    generation, mirrors, logs or public metadata. The store loaded above
+    //    already validated; upsert this run's candidates while keeping all
+    //    prior entries so rollback of older generations still resolves.
     for channel in channels.iter() {
         for candidate in &channel.candidates {
             let secret_ref = SecretStore::secret_ref(&candidate.id);
@@ -114,8 +127,24 @@ pub async fn write_outputs(
             );
         }
     }
+    // Validate every candidate secret_ref before writing or committing: a
+    // generation must never be published while any referenced secret is
+    // missing. Then reload what was actually persisted and validate again.
+    let candidate_secret_refs = collect_candidate_secret_refs(channels);
+    secrets
+        .validate_refs(candidate_secret_refs.iter().map(String::as_str))
+        .context("candidate secret store is missing referenced entries before save")?;
     let secret_hint = crate::generation::relative_path(&config.output_dir, &secret_path);
     let secret_meta = secrets.save_atomic(&secret_path, &secret_hint)?;
+    let persisted_secrets = SecretStore::load(&secret_path).with_context(|| {
+        format!(
+            "failed to reload secret store {} after save",
+            secret_path.display()
+        )
+    })?;
+    persisted_secrets
+        .validate_refs(candidate_secret_refs.iter().map(String::as_str))
+        .context("persisted secret store is missing referenced candidate secrets")?;
 
     // 3. Render generation files. Result playlists contain placeholders so
     //    the immutable generation never carries plaintext tokens; hls.* only
@@ -268,6 +297,19 @@ pub async fn write_outputs(
     )
     .await?;
     Ok(summary)
+}
+
+fn collect_candidate_secret_refs(channels: &[ChannelPlan]) -> Vec<String> {
+    let mut refs = Vec::new();
+    for channel in channels {
+        for candidate in &channel.candidates {
+            let secret_ref = SecretStore::secret_ref(&candidate.id);
+            if !refs.contains(&secret_ref) {
+                refs.push(secret_ref);
+            }
+        }
+    }
+    refs
 }
 
 fn build_channel_observations(channels: &[ChannelPlan]) -> Vec<ChannelObservation> {
